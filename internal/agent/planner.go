@@ -14,6 +14,8 @@ import (
 
 const maxPlanOutputTokens = 768
 
+var jsonObjectFormat = json.RawMessage(`{"type":"json_object"}`)
+
 type planEnvelope struct {
 	Tasks []MicroTask `json:"tasks"`
 }
@@ -22,26 +24,13 @@ type planEnvelope struct {
 // No tool schemas are sent during planning to keep the prompt small and deterministic.
 func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal string) ([]MicroTask, error) {
 	availableTools := e.tools.Names()
-	toolSummary := "none"
-	if len(availableTools) > 0 {
-		toolSummary = strings.Join(availableTools, ", ")
-	}
-
 	sysPrompt := fmt.Sprintf(
-		"You are a micro-task planner for local coding agents running on 8GB GPU RAM.\n"+
-			"Decompose the user goal into atomic, ordered micro-tasks (up to %d).\n"+
-			"Rules:\n"+
-			"- If the goal has multiple phases (explore/find, modify/write, verify/test, error-fixing), create separate micro-tasks for each phase.\n"+
-			"- For bug-fixing, refactoring, or database queries, plan an inspection task first, an edit/action task second, and a verification task last.\n"+
-			"- Use a single micro-task ONLY for trivial direct questions.\n"+
-			"- Assign only the minimum tools from [%s] needed for each micro-task.\n"+
-			"- Use depends_on to chain prerequisite task IDs.\n"+
-			"- Respond ONLY with valid JSON.\n"+
-			"Example:\n"+
-			"{\"tasks\":[{\"id\":\"t1\",\"goal\":\"List repository files\",\"depends_on\":[],\"tools\":[\"list_dir\"]},"+
-			"{\"id\":\"t2\",\"goal\":\"Read key Go files to determine each package's role\",\"depends_on\":[\"t1\"],\"tools\":[\"read_range\"]}]}",
+		"Split the goal into single-action tasks. Each task uses one tool and does not execute the work.\n"+
+			"Return JSON only. At most %d tasks.\n"+
+			"{\"tasks\":[{\"id\":\"t1\",\"goal\":\"Read main.go\",\"done_when\":\"the relevant lines are known\",\"depends_on\":[],\"tools\":[\"read_range\"]}]}\n"+
+			"Pick tool names only from this index:\n%s",
 		e.cfg.MaxMicroTasks,
-		toolSummary,
+		e.toolIndex(),
 	)
 
 	messages := []llm.Message{
@@ -63,10 +52,11 @@ func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal 
 	}
 
 	resp, err := e.provider.Chat(ctx, llm.ChatRequest{
-		Model:       e.cfg.Model,
-		Messages:    messages,
-		MaxTokens:   maxOut,
-		Temperature: 0.0,
+		Model:          e.cfg.Model,
+		Messages:       messages,
+		MaxTokens:      maxOut,
+		Temperature:    0.0,
+		ResponseFormat: jsonObjectFormat,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("planning inference failed: %w", err)
@@ -77,14 +67,17 @@ func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal 
 
 	tasks, ok := parsePlanJSON(resp.Content, availableTools)
 	if !ok {
-		// Graceful fallback for tiny models on simple prompts: run as a single atomic micro-task.
+		// A tiny model that cannot return a plan still gets one answer-only step.
+		// No tool schemas are loaded until a later step names a single tool.
 		return []MicroTask{{
-			ID:    "t1",
-			Goal:  userGoal,
-			Tools: availableTools,
+			ID:       "t1",
+			Goal:     userGoal,
+			DoneWhen: "the user goal is answered",
+			Tools:    []string{},
 		}}, nil
 	}
 
+	tasks = splitAtomic(tasks)
 	if len(tasks) > e.cfg.MaxMicroTasks {
 		return nil, fmt.Errorf("planner produced %d micro-tasks, exceeding limit %d", len(tasks), e.cfg.MaxMicroTasks)
 	}
@@ -157,11 +150,13 @@ func parsePlanJSON(raw string, availableTools []string) ([]MicroTask, bool) {
 			deps = append(deps, d)
 		}
 
+		doneWhen := textutil.TruncateBytes(textutil.CompactWhitespace(rawTask.DoneWhen), 240)
 		cleaned = append(cleaned, MicroTask{
 			ID:        id,
 			Goal:      goal,
 			DependsOn: deps,
 			Tools:     filteredTools,
+			DoneWhen:  doneWhen,
 		})
 	}
 

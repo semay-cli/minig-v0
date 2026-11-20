@@ -108,14 +108,15 @@ func TestEngineMicroTaskDecompositionAndContextIsolation(t *testing.T) {
 	if len(mock.Requests[0].Tools) != 0 {
 		t.Errorf("planner should receive 0 tool schemas, got %d", len(mock.Requests[0].Tools))
 	}
-	// Verify request 1 (t1) received ONLY list_dir
-	if len(mock.Requests[1].Tools) != 1 || mock.Requests[1].Tools[0].Name != "list_dir" {
-		t.Errorf("t1 expected only list_dir, got %+v", mock.Requests[1].Tools)
+	// Each micro-task receives only the one tool the planner assigned.
+	t1Names := specNames(mock.Requests[1].Tools)
+	if len(t1Names) != 1 || !t1Names["list_dir"] {
+		t.Errorf("t1 expected only list_dir, got %v", t1Names)
 	}
-	// Verify request 3 (t2) received ONLY read_range and fresh isolated messages
 	t2Req := mock.Requests[3]
-	if len(t2Req.Tools) != 1 || t2Req.Tools[0].Name != "read_range" {
-		t.Errorf("t2 expected only read_range, got %+v", t2Req.Tools)
+	t2Names := specNames(t2Req.Tools)
+	if len(t2Names) != 1 || !t2Names["read_range"] {
+		t.Errorf("t2 expected only read_range, got %v", t2Names)
 	}
 	if len(t2Req.Messages) != 2 {
 		t.Errorf("t2 should start with fresh 2-message context, got %d messages", len(t2Req.Messages))
@@ -154,6 +155,59 @@ func TestEngineSingleTaskFastPathAndFallbackPlan(t *testing.T) {
 	}
 	if len(mock.Requests) != 2 {
 		t.Errorf("expected exactly 2 LLM calls (plan + 1 task, skipping synthesis), got %d", len(mock.Requests))
+	}
+}
+
+func specNames(specs []llm.ToolSpec) map[string]bool {
+	names := make(map[string]bool, len(specs))
+	for _, spec := range specs {
+		names[spec.Name] = true
+	}
+	return names
+}
+
+func TestSplitAtomicOneToolPerStep(t *testing.T) {
+	tasks := splitAtomic([]MicroTask{
+		{ID: "t1", Goal: "Find and read the handler", Tools: []string{"glob_files", "read_range"}},
+		{ID: "t2", Goal: "Edit the handler", DependsOn: []string{"t1"}, Tools: []string{"edit_file"}},
+	})
+	ordered, err := orderDAG(tasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ordered) != 3 {
+		t.Fatalf("expected 3 steps, got %+v", ordered)
+	}
+	if ordered[0].ID != "t1" || len(ordered[0].Tools) != 1 || ordered[0].Tools[0] != "glob_files" {
+		t.Fatalf("first step = %+v", ordered[0])
+	}
+	if ordered[1].Tools[0] != "read_range" || len(ordered[1].DependsOn) != 1 || ordered[1].DependsOn[0] != "t1" {
+		t.Fatalf("second step = %+v", ordered[1])
+	}
+	if ordered[2].ID != "t2" || ordered[2].Tools[0] != "edit_file" || ordered[2].DependsOn[0] != ordered[1].ID {
+		t.Fatalf("edit step = %+v", ordered[2])
+	}
+}
+
+func TestClassifyTaskContract(t *testing.T) {
+	status, summary, artifact, kind := classifyAnswer(`{"status":"failed","summary":"need a file read","artifact":"read_range"}`)
+	if kind != "contract" || status != "failed" || artifact != "read_range" || summary == "" {
+		t.Fatalf("contract = (%s, %s, %s, %s)", status, summary, artifact, kind)
+	}
+	if _, ok := exactToolName(artifact, []string{"read_range", "git"}); !ok {
+		t.Fatal("expected artifact to name read_range")
+	}
+	_, _, _, kind = classifyAnswer("Found version.txt in workspace root.")
+	if kind != "prose" {
+		t.Fatalf("prose kind = %s", kind)
+	}
+}
+
+func TestParsePlanKeepsDoneWhen(t *testing.T) {
+	raw := `{"tasks":[{"id":"t1","goal":"Read the file","done_when":"the version string is known","tools":["read_range"]}]}`
+	tasks, ok := parsePlanJSON(raw, []string{"read_range", "think"})
+	if !ok || len(tasks) != 1 || tasks[0].DoneWhen != "the version string is known" {
+		t.Fatalf("plan = (%+v, %v)", tasks, ok)
 	}
 }
 

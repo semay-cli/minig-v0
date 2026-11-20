@@ -287,6 +287,11 @@ func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatRespo
 		return llm.ChatResponse{}, fmt.Errorf("chat response exceeds %d bytes", MaxResponseBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusBadRequest && len(input.ResponseFormat) > 0 {
+			// Older llama.cpp builds reject response_format. Retry once without it.
+			input.ResponseFormat = nil
+			return c.Chat(ctx, input)
+		}
 		return llm.ChatResponse{}, fmt.Errorf("chat endpoint returned %s: %s", resp.Status, extractErrorMessage(respBody))
 	}
 

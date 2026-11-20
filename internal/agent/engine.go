@@ -57,6 +57,8 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		return RunResult{}, errors.New("user goal must not be empty")
 	}
 
+	ctx = builtin.WithBoard(ctx, builtin.NewBoard())
+
 	ledger, err := budget.NewLedger(budget.Limits{
 		MaxTotalTokens:       e.cfg.TotalRunTokens,
 		MaxTaskContextTokens: e.cfg.TaskContextTokens,
@@ -78,10 +80,10 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		Stats:     ledger.Stats(),
 	})
 
-	completed := make(map[string]TaskResult, len(tasks))
 	results := make([]TaskResult, 0, len(tasks))
 
-	for idx, task := range tasks {
+	for idx := 0; idx < len(tasks); idx++ {
+		task := tasks[idx]
 		if err := ctx.Err(); err != nil {
 			return RunResult{}, err
 		}
@@ -100,13 +102,12 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			Stats:     ledger.Stats(),
 		})
 
-		res, err := e.executeMicroTask(ctx, taskBudget, goal, task, completed)
+		res, err := e.executeMicroTask(ctx, taskBudget, goal, task, results)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("micro-task %q failed: %w", task.ID, err)
 		}
 		taskBudget.Complete()
 
-		completed[task.ID] = res
 		results = append(results, res)
 
 		e.emit(Event{
@@ -117,6 +118,19 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			TaskTotal: len(tasks),
 			Stats:     ledger.Stats(),
 		})
+
+		if res.Status == "failed" && task.Depth < 1 {
+			kids := e.recoverFailedTask(ctx, ledger, task, res)
+			if len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
+				tasks = insertTasks(tasks, idx+1, kids)
+				e.emit(Event{
+					Kind:      EventPlanReady,
+					Message:   fmt.Sprintf("split failed step %s into %d smaller step(s)", task.ID, len(kids)),
+					TaskTotal: len(tasks),
+					Stats:     ledger.Stats(),
+				})
+			}
+		}
 	}
 
 	// Fast path: single micro-task output is already the final answer.
@@ -284,40 +298,25 @@ func (e *Engine) executeMicroTask(
 	tb *budget.TaskBudget,
 	overallGoal string,
 	task MicroTask,
-	completed map[string]TaskResult,
+	done []TaskResult,
 ) (TaskResult, error) {
-	// Expose ONLY the tools allowed for this micro-task.
-	allowedSpecs := e.tools.Specs(task.Tools)
+	// One to three schemas. nil must never reach Specs: nil means every tool.
+	bound := boundToolNames(task.Tools)
+	task.Tools = bound
+	toolIndex := e.toolIndex()
 
-	// Build a minimal, isolated prompt containing only direct dependency outputs.
-	var prompt strings.Builder
-	fmt.Fprintf(&prompt, "Overall Goal: %s\n", textutil.TruncateBytes(overallGoal, 512))
-	if len(task.DependsOn) > 0 {
-		prompt.WriteString("\nPrerequisite Findings:\n")
-		for _, depID := range task.DependsOn {
-			if depRes, ok := completed[depID]; ok {
-				fmt.Fprintf(&prompt, "- [%s] (%s): %s\n",
-					depID,
-					textutil.TruncateBytes(depRes.Task.Goal, 120),
-					textutil.TruncateBytes(depRes.Output, maxArtifactBytes),
-				)
-			}
-		}
+	observation := ""
+	nudge := ""
+	nudged := false
+	repairs := 0
+	repairLimit := e.cfg.MaxRetries
+	if repairLimit < 0 {
+		repairLimit = 0
 	}
-	fmt.Fprintf(&prompt, "\nCurrent Micro-Task [%s]: %s\n", task.ID, task.Goal)
-
-	messages := []llm.Message{
-		{
-			Role: llm.RoleSystem,
-			Content: "Execute ONLY the Current Micro-Task. Call allowed tools only when needed to inspect or modify files. " +
-				"If a tool call fails, inspect the error diagnostic and self-correct immediately. " +
-				"Once complete, respond with a concise, factual summary of what you found or changed.",
-		},
-		{
-			Role:    llm.RoleUser,
-			Content: prompt.String(),
-		},
+	if repairLimit > 3 {
+		repairLimit = 3
 	}
+	constrainNext := false
 
 	toolCallsCount := 0
 	var trace []ToolTraceItem
@@ -327,6 +326,21 @@ func (e *Engine) executeMicroTask(
 		if _, err := tb.NextStep(); err != nil {
 			return TaskResult{}, err
 		}
+
+		var allowedSpecs []llm.ToolSpec
+		var format json.RawMessage
+		if constrainNext {
+			format = jsonObjectFormat
+			constrainNext = false
+		} else {
+			allowedSpecs = e.tools.Specs(bound)
+		}
+
+		messages := []llm.Message{
+			{Role: llm.RoleSystem, Content: workerSystemPrompt},
+			{Role: llm.RoleUser, Content: renderTaskPrompt(overallGoal, task, done, observation, toolIndex, nudge)},
+		}
+		nudge = ""
 
 		promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, allowedSpecs)
 		if err != nil {
@@ -343,11 +357,12 @@ func (e *Engine) executeMicroTask(
 		}
 
 		resp, err := e.provider.Chat(ctx, llm.ChatRequest{
-			Model:       e.cfg.Model,
-			Messages:    messages,
-			Tools:       allowedSpecs,
-			MaxTokens:   maxOut,
-			Temperature: e.cfg.Temperature,
+			Model:          e.cfg.Model,
+			Messages:       messages,
+			Tools:          allowedSpecs,
+			MaxTokens:      maxOut,
+			Temperature:    e.cfg.Temperature,
+			ResponseFormat: format,
 		})
 		if err != nil {
 			return TaskResult{}, err
@@ -355,102 +370,192 @@ func (e *Engine) executeMicroTask(
 		if err := tb.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
 			return TaskResult{}, err
 		}
+		if strings.TrimSpace(resp.Reasoning) != "" {
+			builtin.RememberThought(ctx, textutil.TruncateBytes(resp.Reasoning, 240))
+			e.emit(Event{
+				Kind:    EventToken,
+				TaskID:  task.ID,
+				Message: "thinking: " + textutil.TruncateBytes(resp.Reasoning, 180),
+			})
+		}
 		if strings.TrimSpace(resp.Content) != "" {
 			e.emit(Event{
 				Kind:    EventToken,
 				TaskID:  task.ID,
-				Message: textutil.TruncateBytes(resp.Content, 400),
+				Message: textutil.TruncateBytes(resp.Content, 240),
 			})
 		}
 
-		// No tool calls means this micro-task reached its terminal answer.
 		if len(resp.ToolCalls) == 0 {
-			output := textutil.CompactWhitespace(resp.Content)
-			if output == "" {
-				output = "(no output)"
+			status, summary, artifact, kind := classifyAnswer(resp.Content)
+			if kind == "invalid" && repairs < repairLimit {
+				repairs++
+				observation = "invalid JSON. Reply with only the status object. Snippet: " + clip(resp.Content, 240)
+				constrainNext = true
+				continue
 			}
-			output = textutil.TruncateBytes(output, maxArtifactBytes)
+			if kind == "prose" && !nudged && toolCallsCount == 0 && len(bound) > 0 && looksLikeDeferredWork(resp.Content) {
+				nudged = true
+				nudge = "Call the bound tool now."
+				continue
+			}
+			if summary == "" {
+				summary = textutil.CompactWhitespace(resp.Reasoning)
+			}
+			if status == "" {
+				status = "ok"
+			}
 			return TaskResult{
 				Task:       task,
-				Output:     output,
+				Status:     status,
+				Output:     taskOutput(status, summary, artifact),
+				Artifact:   artifact,
 				TokensUsed: tb.TokensUsed(),
 				ToolCalls:  toolCallsCount,
 				ToolTrace:  trace,
 			}, nil
 		}
 
-		messages = append(messages, llm.Message{
-			Role:      llm.RoleAssistant,
-			Content:   resp.Content,
-			ToolCalls: resp.ToolCalls,
+		tc := resp.ToolCalls[0]
+		toolCallsCount++
+		tb.RecordToolCall()
+		e.emit(Event{
+			Kind:    EventToolCall,
+			TaskID:  task.ID,
+			Message: fmt.Sprintf("%s(%s)", tc.Name, textutil.TruncateBytes(string(tc.Arguments), 120)),
 		})
 
-		// Keep tool responses compact so the ephemeral micro-task window stays under TaskContextTokens.
 		perToolCap := e.cfg.MaxToolOutputBytes
-		if ctxByteCap := (e.cfg.TaskContextTokens * 2); ctxByteCap < perToolCap {
+		if ctxByteCap := e.cfg.TaskContextTokens * 2; ctxByteCap < perToolCap {
 			perToolCap = ctxByteCap
 		}
-
-		for _, tc := range resp.ToolCalls {
-			toolCallsCount++
-			tb.RecordToolCall()
-
-			e.emit(Event{
-				Kind:    EventToolCall,
-				TaskID:  task.ID,
-				Message: fmt.Sprintf("%s(%s)", tc.Name, textutil.TruncateBytes(string(tc.Arguments), 120)),
-			})
-
-			toolOut, execErr := e.tools.Execute(ctx, task.Tools, tc.Name, tc.Arguments)
-			rawOut := toolOut
-			if execErr == nil {
-				if herr := httpStatusFailure(tc.Name, rawOut); herr != nil {
-					execErr = herr
-				}
+		toolOut, execErr := e.tools.Execute(ctx, bound, tc.Name, tc.Arguments)
+		rawOut := toolOut
+		if execErr == nil {
+			if herr := httpStatusFailure(tc.Name, rawOut); herr != nil {
+				execErr = herr
 			}
-			var errStr string
-			if execErr != nil {
-				errStr = execErr.Error()
-				failCount[tc.Name]++
-				diag := formatToolErrorDiagnostic(tc.Name, execErr)
-				limit := e.cfg.MaxRetries
-				if limit > 0 && failCount[tc.Name] > limit {
-					diag = fmt.Sprintf("TOOL RETRIES EXHAUSTED (%d/%d). %s Do not call %s again with the same arguments; summarize the failure.", failCount[tc.Name], limit, diag, tc.Name)
-				} else if limit > 0 {
-					diag = fmt.Sprintf("%s\nRETRY %d of %d: adjust parameters or code and try again.", diag, failCount[tc.Name], limit)
-				}
-				if strings.TrimSpace(rawOut) != "" {
-					toolOut = diag + "\nOutput:\n" + rawOut
-				} else {
-					toolOut = diag
-				}
-			} else if compressed, ok := compressOversized(tc.Name, toolOut); ok {
-				toolOut = compressed
+		}
+		var errStr string
+		if execErr != nil {
+			errStr = execErr.Error()
+			failCount[tc.Name]++
+			diag := formatToolErrorDiagnostic(tc.Name, execErr)
+			limit := e.cfg.MaxRetries
+			if limit > 0 && failCount[tc.Name] > limit {
+				diag = fmt.Sprintf("retries exhausted (%d/%d). %s", failCount[tc.Name], limit, diag)
+			} else if limit > 0 {
+				diag = fmt.Sprintf("%s retry %d of %d.", diag, failCount[tc.Name], limit)
 			}
-			toolOut = textutil.TruncateBytes(textutil.CompactWhitespace(toolOut), perToolCap)
+			if strings.TrimSpace(rawOut) != "" {
+				toolOut = diag + " " + rawOut
+			} else {
+				toolOut = diag
+			}
+		} else if compressed, ok := compressOversized(tc.Name, toolOut); ok {
+			toolOut = compressed
+		}
+		toolOut = textutil.TruncateBytes(textutil.CompactWhitespace(toolOut), perToolCap)
+		if len(resp.ToolCalls) > 1 {
+			toolOut += " Ignored extra tool calls. One action per step."
+		}
+		e.emit(Event{
+			Kind:    EventToolResult,
+			TaskID:  task.ID,
+			Message: fmt.Sprintf("%s => %s", tc.Name, textutil.TruncateBytes(toolOut, 180)),
+		})
+		trace = append(trace, ToolTraceItem{
+			TaskID: task.ID,
+			Tool:   tc.Name,
+			Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
+			Output: textutil.TruncateBytes(toolOut, 240),
+			Error:  errStr,
+		})
+		// Drop the raw chat history. The next turn sees only this observation.
+		observation = toolOut
+	}
+}
 
-			e.emit(Event{
-				Kind:    EventToolResult,
-				TaskID:  task.ID,
-				Message: fmt.Sprintf("%s => %s", tc.Name, textutil.TruncateBytes(toolOut, 180)),
-			})
+func (e *Engine) recoverFailedTask(ctx context.Context, ledger *budget.Ledger, task MicroTask, res TaskResult) []MicroTask {
+	if task.Depth >= 1 {
+		return nil
+	}
+	names := e.tools.Names()
+	if name, ok := exactToolName(res.Artifact, names); ok {
+		return []MicroTask{{
+			ID:       task.ID + "_bind",
+			Goal:     task.Goal,
+			DoneWhen: task.DoneWhen,
+			Tools:    []string{name},
+			Depth:    task.Depth + 1,
+		}}
+	}
+	if name, ok := exactToolName(res.Output, names); ok {
+		return []MicroTask{{
+			ID:       task.ID + "_bind",
+			Goal:     task.Goal,
+			DoneWhen: task.DoneWhen,
+			Tools:    []string{name},
+			Depth:    task.Depth + 1,
+		}}
+	}
+	kids, err := e.decomposeStep(ctx, ledger, task, res.Output)
+	if err != nil || len(kids) == 0 {
+		return nil
+	}
+	return kids
+}
 
-			trace = append(trace, ToolTraceItem{
-				TaskID: task.ID,
-				Tool:   tc.Name,
-				Args:   textutil.TruncateBytes(string(tc.Arguments), 512),
-				Output: textutil.TruncateBytes(toolOut, 512),
-				Error:  errStr,
-			})
-
-			messages = append(messages, llm.Message{
-				Role:       llm.RoleTool,
-				Name:       tc.Name,
-				ToolCallID: tc.ID,
-				Content:    toolOut,
-			})
+func (e *Engine) decomposeStep(ctx context.Context, ledger *budget.Ledger, task MicroTask, failure string) ([]MicroTask, error) {
+	tasks, err := e.decompose(ctx, ledger, "Split only this failed step into at most 3 single-tool steps.\nStep: "+task.Goal+"\nError: "+clip(failure, 300))
+	if err != nil {
+		return nil, err
+	}
+	if len(tasks) == 1 && len(tasks[0].Tools) == 0 {
+		return nil, nil
+	}
+	if len(tasks) > 3 {
+		tasks = tasks[:3]
+	}
+	idMap := make(map[string]string, len(tasks))
+	for i := range tasks {
+		old := tasks[i].ID
+		tasks[i].ID = task.ID + "__" + old
+		tasks[i].Depth = task.Depth + 1
+		idMap[old] = tasks[i].ID
+	}
+	for i := range tasks {
+		for j, dep := range tasks[i].DependsOn {
+			if mapped, ok := idMap[dep]; ok {
+				tasks[i].DependsOn[j] = mapped
+			}
 		}
 	}
+	return tasks, nil
+}
+
+func insertTasks(tasks []MicroTask, at int, kids []MicroTask) []MicroTask {
+	if at < 0 {
+		at = 0
+	}
+	if at > len(tasks) {
+		at = len(tasks)
+	}
+	out := make([]MicroTask, 0, len(tasks)+len(kids))
+	out = append(out, tasks[:at]...)
+	out = append(out, kids...)
+	out = append(out, tasks[at:]...)
+	return out
+}
+
+func looksLikeDeferredWork(content string) bool {
+	text := strings.ToLower(content)
+	for _, phrase := range []string{"i will ", "i'll ", "let me ", "going to ", "first i ", "next i "} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 func formatToolErrorDiagnostic(toolName string, err error) string {
@@ -459,10 +564,10 @@ func formatToolErrorDiagnostic(toolName string, err error) string {
 		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: Inspect the exact lines with read_range to verify whitespace and indentation, then retry edit_file with precise context.", msg)
 	}
 	if strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such file") || strings.Contains(msg, "access path") {
-		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: File or path was not found. Use list_dir or search_text to locate the correct file path before retrying.", msg)
+		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: File or path was not found. Use glob_files, list_dir, or search_text to locate the correct path before retrying.", msg)
 	}
 	if strings.Contains(strings.ToLower(msg), "syntax") || strings.Contains(strings.ToLower(msg), "relation") || strings.Contains(strings.ToLower(msg), "column") {
-		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: Database or syntax error. Inspect schema using describe_table or list_tables before executing SQL.", msg)
+		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: Database or syntax error. Call postgres with action=tables or action=describe before running the SQL again.", msg)
 	}
 	return "error: " + msg
 }

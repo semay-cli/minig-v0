@@ -20,8 +20,8 @@ import (
 
 const (
 	maxInspectFileBytes = 512 * 1024
-	defaultReadLines    = 80
-	maxReadLines        = 200
+	defaultReadLines    = 120
+	maxReadLines        = 400
 	defaultListEntries  = 60
 	maxListEntries      = 200
 	defaultSearchHits   = 25
@@ -34,6 +34,13 @@ func RegisterHeadless(reg *tool.Registry) error {
 	if reg == nil {
 		return errors.New("tool registry must not be nil")
 	}
+	if err := registerShared(reg); err != nil {
+		return err
+	}
+	return reg.Register(&postgresTool{allowWrite: pgWritesFromEnv()})
+}
+
+func registerShared(reg *tool.Registry) error {
 	tools := []tool.Tool{
 		&observabilityHTTPTool{},
 		&logTemplateMinerTool{},
@@ -42,6 +49,10 @@ func RegisterHeadless(reg *tool.Registry) error {
 		&webFetchTool{},
 		&docExtractTool{},
 		&sessionScratchpadTool{},
+		&thinkTool{},
+		&planTool{},
+		&listToolsTool{reg: reg},
+		&schemaTool{reg: reg},
 	}
 	for _, t := range tools {
 		if err := reg.Register(t); err != nil {
@@ -61,18 +72,21 @@ func RegisterAll(reg *tool.Registry, ws *safety.Workspace, allowWrite bool) erro
 		return errors.New("workspace must not be nil")
 	}
 
-	// Always register headless tools
-	if err := RegisterHeadless(reg); err != nil {
+	if err := registerShared(reg); err != nil {
+		return err
+	}
+	if err := reg.Register(&postgresTool{allowWrite: allowWrite || pgWritesFromEnv()}); err != nil {
 		return err
 	}
 
-	// Register workspace tools
 	tools := []tool.Tool{
 		&workspaceCodeTool{ws: ws, allowWrite: allowWrite},
 		&listDirTool{ws: ws},
 		&readRangeTool{ws: ws},
 		&searchTextTool{ws: ws},
 		&fileInfoTool{ws: ws},
+		&globFilesTool{ws: ws},
+		&gitTool{ws: ws, allowWrite: allowWrite},
 	}
 	if allowWrite {
 		tools = append(tools,
@@ -80,6 +94,8 @@ func RegisterAll(reg *tool.Registry, ws *safety.Workspace, allowWrite bool) erro
 			&editFileTool{ws: ws},
 			&appendFileTool{ws: ws},
 			&deleteFileTool{ws: ws},
+			&createFileTool{ws: ws},
+			&mkdirTool{ws: ws},
 			&workspaceTerminalTool{ws: ws},
 		)
 	}
@@ -185,7 +201,7 @@ type readRangeTool struct {
 func (t *readRangeTool) Name() string   { return "read_range" }
 func (t *readRangeTool) ReadOnly() bool { return true }
 func (t *readRangeTool) Description() string {
-	return "Read a bounded 1-based line slice from a text file in the workspace."
+	return "Read a text file with 1-based line numbers. Use this before edit_file. start_line defaults to 1. max_lines defaults to 120 and caps at 400."
 }
 func (t *readRangeTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -274,7 +290,20 @@ func (t *readRangeTool) Execute(ctx context.Context, rawArgs json.RawMessage) (s
 		header += ", more available"
 	}
 	header += "):\n"
-	return header + sliced, nil
+	return header + numberLines(sliced, args.StartLine), nil
+}
+
+func numberLines(sliced string, start int) string {
+	trimmed := strings.TrimSuffix(sliced, "\n")
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
+	var buf strings.Builder
+	for i, line := range lines {
+		fmt.Fprintf(&buf, "%6d|%s\n", start+i, line)
+	}
+	return buf.String()
 }
 
 // --- search_text ---
@@ -404,7 +433,7 @@ type writeFileTool struct {
 func (t *writeFileTool) Name() string   { return "write_file" }
 func (t *writeFileTool) ReadOnly() bool { return false }
 func (t *writeFileTool) Description() string {
-	return "Write UTF-8 text content to a file inside the workspace, creating parent directories if needed."
+	return "Create or overwrite a UTF-8 text file inside the workspace, including parent directories. Use create_file when the file must not already exist, and edit_file to change a unique snippet."
 }
 func (t *writeFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
@@ -468,7 +497,7 @@ type editFileTool struct {
 func (t *editFileTool) Name() string   { return "edit_file" }
 func (t *editFileTool) ReadOnly() bool { return false }
 func (t *editFileTool) Description() string {
-	return "Replace a unique exact text block in an existing workspace file without rewriting the whole file."
+	return "Replace one exact snippet in an existing file. Read the file first and copy old_text with its original indentation. old_text must match once."
 }
 func (t *editFileTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{

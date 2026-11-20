@@ -12,6 +12,8 @@ type MicroTask struct {
 	Goal      string   `json:"goal"`
 	DependsOn []string `json:"depends_on,omitempty"`
 	Tools     []string `json:"tools,omitempty"`
+	DoneWhen  string   `json:"done_when,omitempty"`
+	Depth     int      `json:"-"`
 }
 
 // ToolTraceItem records a single tool invocation for telemetry and microservice consumers.
@@ -26,7 +28,9 @@ type ToolTraceItem struct {
 // TaskResult stores the compacted outcome of a completed micro-task.
 type TaskResult struct {
 	Task       MicroTask       `json:"task"`
+	Status     string          `json:"status,omitempty"`
 	Output     string          `json:"output"`
+	Artifact   string          `json:"artifact,omitempty"`
 	TokensUsed int             `json:"tokens_used"`
 	ToolCalls  int             `json:"tool_calls"`
 	ToolTrace  []ToolTraceItem `json:"tool_trace,omitempty"`
