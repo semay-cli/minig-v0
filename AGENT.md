@@ -2,7 +2,7 @@
 
 > **minig** is an ultra-lean, local-first coding agent engine engineered specifically for quantized local LLMs running on consumer GPUs with **8 GB VRAM** (e.g., RTX 3060/4060, Apple Silicon unified memory).
 >
-> By breaking high-level developer goals into an acyclic directed graph (DAG) of **atomic micro-tasks**, minig ensures that each reasoning step fits within tight local context windows (3K–4K tokens), enforces strict resource and step budgets, isolates execution environments, provides diagnostic error-healing loops, and connects seamlessly to advanced **MCP (Model Context Protocol)** servers for Git, PostgreSQL, Docker, and file manipulation.
+> By breaking high-level developer goals into an acyclic directed graph (DAG) of **atomic micro-tasks**, minig keeps each step to one tool schema. File, git, and PostgreSQL tools are built in. The current loop is documented in [`docs/technical.md`](./docs/technical.md) and [`README.md`](./README.md). Where this specification disagrees with those, follow the code and `docs/technical.md`.
 
 ---
 

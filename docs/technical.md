@@ -165,13 +165,17 @@ Do not bypass `Validate` to “just try” a request. The HTTP layer turns a val
 goal
   → textutil.CompactWhitespace          empty goal is an error
   → budget.NewLedger
+  → WithBoard                           in-memory plan/think notes for this run
   → Engine.decompose                    one model call, no tool schemas
+        splitAtomic                     more than one tool becomes a chain of one-tool steps
   → event plan_ready
-  → for task in topological order:
+  → for task in topological order (the slice can grow):
         ledger.StartTask
         event task_start
-        executeMicroTask                fresh message list
+        executeMicroTask                fresh state prompt, one bound schema
         event task_done
+        if status is failed and depth is 0:
+            recoverFailedTask           bind the named tool, or split into ≤3 steps once
   → if one task: its output is the answer
   → else: event synthesizing, Engine.synthesize
         if synthesis cannot fit the budget: assembleFallbackAnswer (no model call)
@@ -181,31 +185,39 @@ goal
 
 ### 5.2 Planning (`planner.go`)
 
-`decompose` sends a system prompt that lists tool **names** only, not JSON schemas. The model must return:
+`decompose` sends tool names and a one-line description, not JSON schemas. The model must return one tool per task:
 
 ```json
-{"tasks":[{"id":"t1","goal":"…","depends_on":[],"tools":["read_range"]}]}
+{"tasks":[{"id":"t1","goal":"Read main.go","done_when":"the relevant lines are known","depends_on":[],"tools":["read_range"]}]}
 ```
 
-`parsePlanJSON` uses `extractJSONObject`, a brace scanner that skips strings, so a `<think>` block or a markdown fence around the object still yields the object. Hallucinated tool names are dropped. Duplicate ids are rewritten. Self-dependencies are dropped. Unknown dependency ids fail in `orderDAG`.
+The request sets `response_format` to `{"type":"json_object"}`. If llama.cpp returns HTTP 400, `llamacpp.Client.Chat` retries that call once with the field removed.
+
+`parsePlanJSON` uses `extractJSONObject`, a brace scanner that skips strings, so a `<think>` block or a markdown fence around the object still yields the object. Hallucinated tool names are dropped. Duplicate ids are rewritten. Self-dependencies are dropped. Unknown dependency ids fail in `orderDAG`. `done_when` is kept and clipped.
+
+`splitAtomic` runs before `orderDAG`. A task with two or three tools becomes that many steps, each with one tool. Later siblings depend on the previous sibling. A task that depended on the original id is pointed at the last sibling. More than three tools on one planned task are truncated to three before the split.
 
 `orderDAG` is Kahn’s algorithm: in-degree from `depends_on`, queue of zeros, emit, decrement. If the emitted count is not the task count, the error is `micro-task plan contains a dependency cycle`.
 
-If parsing fails, the fallback is a single task `t1` whose tool list is every registered name. That is deliberate. A small model that cannot plan still gets one isolated attempt.
+If parsing fails, the fallback is a single task `t1` with an empty tool list. No schemas are loaded. The model can answer in prose, or return `status=failed` with `artifact` set to a tool name so `recoverFailedTask` binds that tool on the next step.
 
 ### 5.3 One micro-task (`executeMicroTask`)
 
-The prompt contains the overall goal (truncated), the text outputs of `depends_on` tasks only, and the current goal. It does not contain the other tasks’ raw tool transcripts. `Registry.Specs(task.Tools)` is the only schema block sent. `nil` means “all tools”; a non-nil list means “these names, ignore unknown”.
+`renderTaskPrompt` rebuilds the user message every turn from `state.go`. It contains `current_goal`, `active_task`, `done_when`, `bound_tools`, one-line `completed_steps`, `relevant_artifacts` for direct dependencies, `last_observation`, and `available_tools_summary` (name plus 80 characters of description). It does not replay prior assistant or tool messages.
+
+`boundToolNames` caps the task at three tools. `Registry.Specs` is called with that slice. An empty slice sends no schemas. `nil` still means “all tools” inside `Specs`, so the engine never passes `nil`.
 
 Each loop iteration:
 
 1. `TaskBudget.NextStep`. Past `MaxStepsPerTask` the task returns `ErrMaxTaskStepsExceeded`.
 2. `Provider.CountTokens`. `TaskBudget.CheckPrompt` rejects a prompt over the task window.
 3. `clampCompletionTokens` leaves room inside `TaskContextTokens` and, when set, `MaxCompletionTokens`.
-4. `Provider.Chat` with `tool_choice` equivalent of auto (the llama.cpp client sets that when tools are present).
-5. Non-empty assistant text emits `EventToken`.
-6. Zero tool calls: compact the text, cap it at `maxArtifactBytes` (1200), return `TaskResult`.
-7. Otherwise append the assistant message and run each call through `Registry.Execute(ctx, task.Tools, name, args)`.
+4. `Provider.Chat`. When tools are present the llama.cpp client sets `tool_choice` to `auto`. A JSON-repair turn sends `response_format` and no tools.
+5. Non-empty assistant text emits `EventToken`. Inline reasoning is stored with `RememberThought` and emitted as a short `thinking:` token event.
+6. Zero tool calls: `classifyAnswer`. A leading `{` must match the task contract (`status` `ok` or `failed`, plus `summary`, optional `artifact`). Other prose is accepted. Invalid JSON sets `constrainNext` and retries up to three times (`MaxRetries`, capped at 3) with only the bad snippet in `last_observation`. A prose reply that says it will call a tool, before any tool call, gets one nudge: `Call the bound tool now.`
+7. One tool call: `Registry.Execute` for the first call only. Extra calls are ignored and the observation says so. The raw transcript is discarded. The next turn sees `last_observation`.
+
+`recoverFailedTask` runs after a step whose `Status` is `failed` and whose `Depth` is 0. If `artifact` or the output is exactly a registered tool name, it inserts one step bound to that tool. Otherwise `decomposeStep` asks for at most three single-tool steps. Children get `Depth` 1 and are not split again. Insertion is skipped when it would pass `MaxMicroTasks`.
 
 Failure handling inside the task, before the text is shown to the model:
 
@@ -307,11 +319,17 @@ type Tool interface {
 
 ### 8.2 Registration
 
-`RegisterHeadless` (`builtin.go`): `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad`.
+`registerShared` (`builtin.go`): `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad`, `think`, `plan`, `list_available_tools`, `get_tool_schema`.
 
-`RegisterAll` calls `RegisterHeadless`, then `workspace_code`, `list_dir`, `read_range`, `search_text`, `file_info`. With `allowWrite`: `write_file`, `edit_file`, `append_file`, `delete_file`, `workspace_terminal`.
+`RegisterHeadless` calls `registerShared`, then `postgres` with writes enabled only when `MINIG_PG_ALLOW_WRITE` is `1`, `true`, `yes`, or `on`.
 
-`workspace_code` actions are `search`, `symbols`, `git_diff`, `git_log`, `read`, and `patch`. `patch` returns an error when `allowWrite` is false even though the tool is registered. Search prefers `rg` and otherwise walks files, skipping `.git`, `node_modules`, and `vendor`.
+`RegisterAll` calls `registerShared`, then `postgres` with writes when `allowWrite` or that env var is set, then `workspace_code`, `list_dir`, `read_range`, `search_text`, `file_info`, `glob_files`, and `git`. With `allowWrite`: `write_file`, `edit_file`, `append_file`, `delete_file`, `create_file`, `mkdir`, `workspace_terminal`.
+
+`list_available_tools` and `get_tool_schema` hold the registry pointer and call `Specs` at execution time, after registration has finished. `Registry.Execute` releases its lock before `Tool.Execute`, so that lookup does not deadlock.
+
+`git` shells out to `git` with an argument vector, never a shell. Revisions that contain `-`, `..`, or shell metacharacters are rejected. `postgres` speaks the frontend/backend protocol in `pgclient.go` (cleartext, MD5, and SCRAM-SHA-256). SQL is limited to one statement. Read-only verbs are `SELECT`, `WITH`, `SHOW`, `TABLE`, `VALUES`, and `EXPLAIN` without a mutating keyword. `prepareUserSQL` rejects DDL even when `allow_mutation` is set.
+
+`workspace_code` actions are `search`, `symbols`, `git_diff`, `git_log`, `read`, and `patch`. `patch` returns an error when `allowWrite` is false even though the tool is registered. Search prefers `rg` and otherwise walks files, skipping `.git`, `node_modules`, and `vendor`. `read_range` prefixes each line with its number (`     12|code`). Default `max_lines` is 120 and the cap is 400.
 
 ### 8.3 How to add a built-in tool
 
@@ -487,8 +505,8 @@ Pull request contents that reviewers expect:
 
 - `workspace_mode=none` never calls `safety.NewWorkspace` on the process current directory at startup.
 - Write tools are absent from the registry when `AllowWrite` is false, except `workspace_code`, which refuses `patch` itself.
-- Tool schemas in the planning prompt are names only. Full schemas appear only on the task that listed that tool.
-- One micro-task does not receive another task’s raw tool transcript. Only the truncated `TaskResult.Output`.
+- The planning prompt carries names and one-line descriptions. Full schemas appear only on the step bound to that tool, and `splitAtomic` leaves one tool on that step.
+- One micro-task does not receive another task’s raw tool transcript. The next step sees `TaskResult.Output` clipped to one line, plus `relevant_artifacts` for its direct dependencies. Within a step, only `last_observation` survives to the next turn.
 - A tool error is data for the next model turn until `max_retries` is exhausted. It does not abort the HTTP request by itself.
 - `structured_output` is either valid against `response_schema` or absent.
 - Sandbox directories use the `minig-run-` prefix and are removed on every return path, including tool errors (`defer Cleanup`).

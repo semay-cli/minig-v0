@@ -2,7 +2,7 @@
 
 > **minig** is an ultra-lean, local-first coding agent engine engineered specifically for quantized 7B–8B local LLMs running on consumer hardware with **8 GB VRAM** (e.g., NVIDIA RTX 3060/4060, AMD RX 7600, Apple Silicon unified memory).
 >
-> By breaking complex developer goals into a directed acyclic graph (DAG) of **atomic micro-tasks**, `minig` prevents context bloat, enforces strict budget discipline, provides diagnostic error self-healing, and connects seamlessly to advanced **MCP (Model Context Protocol)** servers for Git, PostgreSQL, Docker, and full filesystem operations.
+> By breaking complex developer goals into a directed acyclic graph (DAG) of **atomic micro-tasks**, `minig` keeps each step to one tool schema. File, git, and PostgreSQL tools are built in. External MCP servers remain available for anything else.
 
 ---
 
@@ -20,9 +20,9 @@ Most modern coding agents are designed for trillion-parameter cloud models with 
 | Problem on 8 GB GPUs | minig Solution | Impact |
 |---|---|---|
 | **Context Bloat** | **Micro-Decomposition**: Splits goals into a DAG of atomic tasks (e.g., *Find file* → *Inspect lines* → *Apply edit* → *Verify*). | Each task runs in a fresh, isolated ~2K–4K context window. |
-| **Tool Confusion** | **Tool Scoping**: Each micro-task is provisioned *only* with the tools it needs. | Saves 500–1,500 tokens of schema overhead; eliminates tool hallucination. |
+| **Tool Confusion** | **One schema per step**: A step that names several tools is split into a chain. The prompt carries a one-line tool index; `get_tool_schema` loads a single parameter schema on demand. | A sub-7B model is not asked to choose among 20 JSON schemas. |
 | **Silent Edits & Loops** | **Budget Ledger**: Hard step limits per task (default 16) and run-wide token caps (default 32K). | Prevents infinite loops and runaway GPU memory consumption. |
-| **Failing Edits** | **Diagnostic Error Fixing**: Surgical near-match diagnostics and actionable recovery hints injected into error responses. | Allows 7B models to self-correct whitespace/indentation errors immediately. |
+| **Failing Edits** | **Retry, then split**: The same tool can be retried with the error text. A failed step is rebound to the tool it names, or split into at most three smaller steps. | The model is not asked to plan and edit in the same turn. |
 | **Heavy Dependencies** | **Pure Go Standard Library**: No Python runtime, no Node.js orchestration frameworks, zero external dependencies. | Fast native binary (<15 MB), instant startup, zero configuration friction. |
 | **Integration Needs** | **Dual Interface**: Runs as an interactive/scriptable CLI tool or an HTTP REST & SSE streaming API server. | Embeds into IDE extensions, terminals, web apps, and automated workflows. |
 
@@ -78,20 +78,22 @@ The same binary is a local coding agent and a headless SRE service. Neither mode
 | Mode | Command | Workspace | Who calls it |
 |---|---|---|---|
 | Interactive coding | `minig "…"` or `minig acp` | `local` (project files, git, ripgrep) | Terminal, Zed, IntelliJ IDEA, VS Code |
-| Headless automation | `minig serve --host 0.0.0.0 --port 8080` | `none` (no cwd, no `.git`) | Python alerting and log pipelines |
+| Headless automation | `minig serve --host 0.0.0.0 --port 8090` | `none` (no cwd, no `.git`) | Python alerting and log pipelines |
 
 `minig acp` speaks Agent Client Protocol JSON-RPC on stdin/stdout. File reads, writes, and terminal commands are handed back to the IDE. Copy-paste configs for Zed (`~/.config/zed/settings.json`), JetBrains (`~/.jetbrains/acp.json`), and VS Code are in [`docs/ide-setup.md`](./docs/ide-setup.md) and [`configs/ide/`](./configs/ide/).
 
 `minig serve` defaults to `workspace_mode=none`. `POST /v1/agent/run` accepts `prompt`, `context_data`, `allowed_tools`, `response_schema`, and `llm_config`. Per-request llama.cpp routing uses `X-LLM-Base-URL`, `X-LLM-API-Key`, and `X-LLM-Model` (or `llm_config` in the body), then the IDE environment (`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`), then `~/.config/minig/config.json`. Set `MINIG_API_KEY` to require a bearer token on the HTTP API. Scratch work for `sandbox_python` goes to `/tmp/minig-run-<id>` and is removed before the response returns.
 
+Keep llama.cpp on port 8080. Start minig's HTTP API on another port:
+
 ```bash
-minig serve --host 0.0.0.0 --port 8080
-python3 examples/python_sre_client.py --base-url http://127.0.0.1:8080
+minig serve --host 0.0.0.0 --port 8090
+python3 examples/python_sre_client.py --base-url http://127.0.0.1:8090
 ```
 
 `minig mcp` serves the built-in tool registry over MCP stdio. The previous `--serve`, `--mcp`, and goal-argument CLI flags still work.
 
-Built-in tools that do not need a project checkout: `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad`. Local sessions also get `workspace_code`, `workspace_terminal` (with `--write`), and the existing file tools.
+Tools that do not need a checkout: `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad`, `think`, `plan`, `postgres`, `list_available_tools`, `get_tool_schema`. A local session also gets file, search, and `git` tools. Writes (`create_file`, `write_file`, `edit_file`, `append_file`, `delete_file`, `mkdir`, `git add` / `commit` / `checkout`, `workspace_terminal`) are registered only with `--write`, or automatically for `minig acp` and `minig mcp`.
 
 ---
 
@@ -142,8 +144,10 @@ Returns a structured JSON document containing the overall answer, individual tas
 
 Run `minig` as an HTTP daemon for IDE plugins (VS Code, JetBrains), web UIs, or external services:
 
+`--serve` keeps the local workspace. Use a port other than the model server:
+
 ```bash
-minig --serve --port 8080 --workspace /path/to/my/project
+minig --serve --port 8090 --workspace /path/to/my/project
 ```
 
 ### Endpoints
@@ -233,92 +237,81 @@ data: {"answer":"Found 1 test file: internal/agent/engine_test.go covering DAG o
 
 ---
 
-## Advanced Capabilities via MCP (Model Context Protocol)
+## Git, PostgreSQL, and optional MCP servers
 
-`minig` includes a native JSON-RPC 2.0 stdio client that connects to any standard MCP server. Tools discovered from MCP servers are automatically namespaced (`mcp_<server>_<tool>`) and available for micro-task allocation.
-
-### 1. Git Capabilities (`mcp-server-git`)
-
-Connect Git tools for committing, branching, diffing, and stashing:
+Git and PostgreSQL are built in. Pass `--write` before a commit or a mutating query.
 
 ```bash
-minig --mcp "git=mcp-server-git --repository ." \
-      --write \
-      "Inspect git diff, create a feature branch 'feat/health-check', and commit changes"
+minig --write "Show git status, then commit the README change with the message 'docs: describe one-tool steps'"
 ```
 
-Available MCP Git Tools:
-- `mcp_git_status`: Query working tree status.
-- `mcp_git_diff`: View line-by-line unified diffs before and after edits.
-- `mcp_git_commit`: Create atomic git commits.
-- `mcp_git_branch` / `mcp_git_checkout`: Branch and checkout management.
-- `mcp_git_log`: View commit history.
-- `mcp_git_stash`: Stash uncommitted changes.
-
-### 2. PostgreSQL Capabilities (`mcp-server-postgres`)
-
-Connect PostgreSQL for schema inspection, query execution, and explain plans:
-
 ```bash
-minig --mcp "pg=mcp-server-postgres postgresql://dev:secret@localhost:5432/myapp" \
-      "Inspect the users table schema and write a migration to add an index on email"
+export MINIG_PG_DSN="postgres://dev:secret@127.0.0.1:5432/myapp?sslmode=disable"
+minig "List the user tables and describe public.users"
 ```
 
-Available MCP PostgreSQL Tools:
-- `mcp_pg_describe_table`: Column types, nullability, constraints, foreign keys.
-- `mcp_pg_list_tables`: Enumerate tables and views in current schema.
-- `mcp_pg_query`: Execute read-only SQL queries (`SELECT`).
-- `mcp_pg_execute`: Run DDL/DML statements (`CREATE INDEX`, `ALTER TABLE`).
-- `mcp_pg_explain`: Analyze query execution plans.
+`postgres` actions are `tables`, `describe`, `query`, and `explain`. `query` is read-only unless the call sets `allow_mutation` and writes are enabled. `DROP`, `ALTER`, `CREATE`, and `TRUNCATE` are refused. Connection fields on the tool override `MINIG_PG_DSN`, then `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, and `PGSSLMODE`. `MINIG_PG_ALLOW_WRITE=1` allows mutations on a headless `minig serve` that was not started with `--write`.
 
-### 3. Combining Multiple MCP Servers
+`git` actions are `status`, `diff`, `log`, `show`, `blame`, and `branch`. With writes: `add`, `commit`, and `checkout`. History rewrites and force-push are not provided.
 
-You can attach multiple MCP servers simultaneously:
+External MCP is for tools minig does not ship. Discovered tools are namespaced `mcp_<server>_<tool>`.
+
+### Extra servers
 
 ```bash
-minig --mcp "git=mcp-server-git --repository ." \
-      --mcp "pg=mcp-server-postgres postgresql://localhost/mydb" \
-      --mcp "docker=mcp-server-docker" \
+minig --mcp "docker=mcp-server-docker" \
       --write \
-      "Check migration table in postgres, restart dev container if needed, and git commit"
+      "Restart the dev container if it is stopped"
+```
+
+### Combining several MCP servers
+
+Repeat `--mcp` to attach more than one external server. Built-in `git` and `postgres` do not need an MCP process.
+
+```bash
+minig --mcp "docker=mcp-server-docker" \
+      --mcp "browser=mcp-server-browser" \
+      --write \
+      "Restart the api container, then commit the updated compose file"
 ```
 
 ---
 
 ## Robust Error Fixing & Self-Correction
 
-Quantized 7B/8B models make mistakes. `minig` turns tool failures into self-correction opportunities:
+A sub-7B model retries inside the current step, then the runtime narrows the work:
 
-```
-┌────────────────────────────────────────────────────────────────────────┐
-│                        Error Recovery Cycle                            │
-├────────────────────────────────────────────────────────────────────────┤
-│ 1. LLM attempts surgical edit with mismatched indentation              │
-│ 2. edit_file detects mismatch, performs fuzzy line search              │
-│ 3. Tool returns structured failure:                                    │
-│    "TOOL EXECUTION FAILED: old_text not found in 'calc.go'.            │
-│     DIAGNOSTIC: similar content found near line 12 (whitespace mismatch│
-│     suspected). Inspect with read_range around line 12."               │
-│ 4. LLM reads diagnostic within its clean micro-task context            │
-│ 5. LLM invokes read_range(path="calc.go", start_line=10, max_lines=6) │
-│ 6. LLM sees exact tab/space indentation and applies corrected edit     │
-└────────────────────────────────────────────────────────────────────────┘
-```
+1. `edit_file` returns a mismatch diagnostic. `read_range` prints `line|text`, so the next read shows the real indentation.
+2. That diagnostic becomes `last_observation`. Earlier chat turns are discarded. The model may retry the same bound tool up to `max_retries` (default 2).
+3. If it answers `{"status":"failed","summary":"...","artifact":"read_range"}`, the next step is bound only to `read_range`.
+4. Otherwise the failed step is split once into at most three single-tool steps.
 
 ---
 
 ## Built-in Tools Reference
 
-| Tool | Mode | Parameters | Description |
-|---|---|---|---|
-| `list_dir` | Read-only | `path`, `limit` | Directory listing, filtering `.git` and symlinks |
-| `read_range` | Read-only | `path`, `start_line`, `max_lines` | Bounded slice of text lines from workspace file |
-| `search_text` | Read-only | `query`, `path`, `max_hits` | Fast recursive substring search with line snippets |
-| `file_info` | Read-only | `path` | File metadata: size, line count, permissions, modified timestamp |
-| `write_file` | Read-write | `path`, `content` | Create or overwrite a file, creating parent directories safely |
-| `edit_file` | Read-write | `path`, `old_text`, `new_text` | Surgical exact-string replacement with fuzzy mismatch diagnostics |
-| `append_file` | Read-write | `path`, `content` | Append content to end of file, creating if absent |
-| `delete_file` | Read-write | `path` | Safely remove a regular file inside the workspace |
+| Tool | Mode | What it does |
+|---|---|---|
+| `list_available_tools` | Read-only | Names and one-line descriptions. Optional `category`: `files`, `git`, `data`, `agent`, `compute`, `ops` |
+| `get_tool_schema` | Read-only | Parameter schema and one example for a single `tool_name` |
+| `think` | Read-only | Records a short reasoning note for this run. Does not change files |
+| `plan` | Read-only | Session task list: `set`, `update`, `list`. At most one item `in_progress` |
+| `list_dir` | Read-only | Directory listing. Skips `.git` and symlinks |
+| `read_range` | Read-only | Numbered lines. Default 120, max 400 |
+| `search_text` | Read-only | Case-insensitive substring search |
+| `glob_files` | Read-only | Glob such as `*.go` or `**/*.sql` |
+| `file_info` | Read-only | Size, line count, permissions, mtime |
+| `workspace_code` | Read-only (`patch` needs writes) | `search`, `symbols`, `git_diff`, `git_log`, `read`, `patch` |
+| `git` | Read-only until `--write` | `status`, `diff`, `log`, `show`, `blame`, `branch`; then `add`, `commit`, `checkout` |
+| `postgres` | Read-only until writes are enabled | `tables`, `describe`, `query`, `explain`. Mutations need `allow_mutation` |
+| `create_file` | Read-write | Create a new file and parent directories. Refuses to overwrite |
+| `mkdir` | Read-write | Create a directory inside the workspace |
+| `write_file` | Read-write | Create or overwrite a file |
+| `edit_file` | Read-write | Replace one exact snippet |
+| `append_file` | Read-write | Append text, creating the file if needed |
+| `delete_file` | Read-write | Remove a regular file inside the workspace |
+| `workspace_terminal` | Read-write | Shell command with the workspace as cwd. Refuses `rm -rf /` and similar |
+| `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad` | Headless | Logs, HTTP, Python sandbox, alerts, and a per-run scratchpad |
 
 ---
 
@@ -352,7 +345,7 @@ Quantized 7B/8B models make mistakes. `minig` turns tool failures into self-corr
 ### Environment Variables
 
 All settings can be specified via environment variables:
-`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`.
+`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
 
 ---
 

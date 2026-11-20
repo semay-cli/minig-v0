@@ -115,11 +115,12 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 
 Every goal, whether it comes from the terminal, an IDE, or HTTP, follows the same loop:
 
-1. **Plan.** The model splits the goal into a small directed graph of tasks. Each task names the few tools it needs. If the model returns junk, minig runs the whole goal as one task.
-2. **Execute.** Each task starts with a fresh prompt: the goal, short notes from the tasks it depends on, and only those tool schemas. The model calls one tool, reads the result, and continues until it answers or hits the step limit.
-3. **Recover.** A failed tool call is sent back as the next tool result, with a short hint (bad edit, missing file, HTTP 4xx/5xx, Python exception). The model can retry up to `max_retries` (default 2). After that it is told to stop retrying and summarize.
-4. **Fit the context.** Huge log-like tool output is compressed with the same normalizer as `log_template_miner` before it is shown to the model.
-5. **Answer.** One task returns its own answer. Several tasks are summarized into one answer. If you passed `response_schema`, the answer is checked against that JSON Schema and reformatted once if it does not match. Read `structured_output` for the object.
+1. **Plan.** The model returns a JSON task list. Each task should name one tool. If it names two or three, minig splits them into a chain before execution. If the plan is not JSON, the goal becomes one answer-only step with no tool schema loaded. The planner asks llama.cpp for a JSON object and retries without that constraint if the server rejects it.
+2. **Execute.** Each step gets a new prompt built from run state: `current_goal`, `completed_steps`, `active_task`, `done_when`, `bound_tools`, `relevant_artifacts`, `last_observation`, and `available_tools_summary`. Only the bound tool's schema is sent (at most three, and one after the split). The model calls that tool once. The raw chat is then dropped; the next turn sees the observation, not the old messages.
+3. **Discover.** The summary lists every tool in one line. `list_available_tools` and `get_tool_schema` return the catalog or one schema when a step is bound to them. A step cannot call a tool whose schema was not loaded.
+4. **Recover.** A failed call stays in `last_observation` with a short hint. The same tool can be retried up to `max_retries` (default 2). A final answer of `{"status":"failed","artifact":"<tool name>"}` starts a new step bound to that tool. Any other failure is split once into at most three smaller steps. Invalid JSON is sent back with only the error, up to three times. Plain text is accepted.
+5. **Fit the context.** Huge log-like tool output is compressed with the same normalizer as `log_template_miner` before it is shown to the model.
+6. **Answer.** One task returns its own answer. Several tasks are summarized into one answer. If you passed `response_schema`, the answer is checked against that JSON Schema and reformatted once if it does not match. Read `structured_output` for the object.
 
 Progress on the terminal looks like this (stderr). The answer is the only thing on stdout, unless you passed `--json`.
 
@@ -140,7 +141,7 @@ Use this when you are in a project checkout and you want a one-shot answer.
 
 ### Read the repo, change nothing
 
-Writes are off unless you pass `--write`. `write_file`, `edit_file`, `append_file`, `delete_file`, and `workspace_terminal` are not offered to the model.
+Writes are off unless you pass `--write`. `create_file`, `write_file`, `edit_file`, `append_file`, `delete_file`, `mkdir`, `git add` / `commit` / `checkout`, and `workspace_terminal` are not offered to the model. `git status` and `git diff` still are.
 
 ```bash
 cd /path/to/your/project
@@ -465,12 +466,12 @@ A client session looks like this (one JSON object per line):
 {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"log_template_miner","arguments":{"logs":"ERROR a\nERROR a\nWARN b"}}}
 ```
 
-To attach a different MCP server *into* a minig run (git, Postgres, and so on), minig is the client:
+Git status and PostgreSQL queries use the built-in `git` and `postgres` tools. Attach an external MCP server only for something minig does not ship. minig is the client:
 
 ```bash
-minig --mcp "git=mcp-server-git --repository ." \
+minig --mcp "docker=mcp-server-docker" \
       --write \
-      "Show git status and summarize the dirty files"
+      "Restart the api container if it is stopped"
 ```
 
 Those remote tools are registered as `mcp_<server>_<tool>`. Repeat `--mcp` for more servers. `MINIG_MCP_SERVERS` is the same list, separated by `;`.
@@ -483,6 +484,11 @@ Headless tools are always available in `none` and `ephemeral` mode, and also in 
 
 | Tool | Use it for |
 |---|---|
+| `list_available_tools` | Names and one-line descriptions. Optional `category`: `files`, `git`, `data`, `agent`, `compute`, `ops`. |
+| `get_tool_schema` | Parameter schema and one example for `tool_name`. |
+| `think` | A private note before a risky step. It does not change files. |
+| `plan` | `set`, `update`, or `list` the session task list. At most one item is `in_progress`. |
+| `postgres` | `tables`, `describe`, `query`, `explain`. Reads are the default. Set `allow_mutation` only when writes are on. `DROP` / `ALTER` / `CREATE` / `TRUNCATE` are refused. Connect with `MINIG_PG_DSN` or `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`. |
 | `observability_http` | `GET`/`POST`/`PUT` with headers, bearer or basic auth, query params, a `loki` or `prometheus` path helper, JSONPath, or a regex extract. HTTP 4xx/5xx is fed back so the model can fix the query. |
 | `log_template_miner` | Turn raw logs into `<UUID>`, `<IP>`, `<NUM>`, `<TIMESTAMP>` templates with counts and a few stack traces. |
 | `sandbox_python` | Run a Python script in `/tmp/minig-run-<id>`. `context_data` is `context.json`. The directory is removed when the script finishes. |
@@ -496,11 +502,14 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 | Tool | When it is registered | Use it for |
 |---|---|---|
 | `list_dir` | always | List a directory inside the workspace |
-| `read_range` | always | Read a line slice (default 80 lines, max 200) |
+| `read_range` | always | Numbered lines (default 120, max 400). Read this before `edit_file` |
 | `search_text` | always | Case-insensitive substring search |
+| `glob_files` | always | Glob such as `*.go` or `**/*.sql` |
 | `file_info` | always | Size, line count, mode, mtime |
 | `workspace_code` | always | `search` (ripgrep or a walker), `symbols`, `git_diff`, `git_log`, `read`. `patch` only if writes are on |
-| `write_file`, `edit_file`, `append_file`, `delete_file` | `--write`, or `acp` / `mcp` | Create, patch, append, or remove a file inside the workspace |
+| `git` | always | `status`, `diff`, `log`, `show`, `blame`, `branch`. `add`, `commit`, and `checkout` only if writes are on |
+| `create_file`, `mkdir` | `--write`, or `acp` / `mcp` | Create a file that must not already exist, or create a directory |
+| `write_file`, `edit_file`, `append_file`, `delete_file` | `--write`, or `acp` / `mcp` | Overwrite, patch, append, or remove a file inside the workspace |
 | `workspace_terminal` | same as writes | Run a shell command with the workspace as cwd. Commands such as `rm -rf /` are refused |
 
 `acp` routes the file and terminal tools through the IDE when the IDE says it can handle them.
