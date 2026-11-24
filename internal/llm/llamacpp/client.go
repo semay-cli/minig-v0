@@ -351,11 +351,15 @@ func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatRespo
 		})
 	}
 
-	// Fallback tool-calling parser if the model emitted tool calls in textual content instead of native tool_calls
-	if len(toolCalls) == 0 && len(wireTools) > 0 {
-		fallbackContent, fallbackCalls := parseFallbackToolCalls(cleanContent)
-		if len(fallbackCalls) > 0 {
+	// Some local models print tool calls as text instead of native tool_calls.
+	// Parse that text even when this turn was not given a schema, so the agent
+	// can rebind the named tool instead of treating the markup as the answer.
+	if len(toolCalls) == 0 {
+		if fallbackContent, fallbackCalls := parseFallbackToolCalls(cleanContent); len(fallbackCalls) > 0 {
 			cleanContent = fallbackContent
+			toolCalls = fallbackCalls
+		} else if fallbackContent, fallbackCalls := parseFallbackToolCalls(reasoning); len(fallbackCalls) > 0 {
+			reasoning = fallbackContent
 			toolCalls = fallbackCalls
 		}
 	}
@@ -477,7 +481,69 @@ func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 		}
 	}
 
+	if looseContent, looseCalls := parseCallStyleToolCalls(content); len(looseCalls) > 0 {
+		return looseContent, looseCalls
+	}
 	return content, nil
+}
+
+// quoteSentinel matches the quote tokens some chat templates leak into text,
+// for example <|“|> and <|”|>.
+var quoteSentinel = regexp.MustCompile(`<\|["“”'‘’«»]\|>`)
+
+// callStyleTool matches call:web_fetch{url:<|“|>http://...}<|”|> and the same
+// shape inside broken <|tool_call> wrappers.
+var callStyleTool = regexp.MustCompile(`call:([A-Za-z_][\w]*)\{([^{}]*)\}`)
+
+var looseJSONKey = regexp.MustCompile(`([{,]\s*)([A-Za-z_][\w]*)(\s*:)`)
+
+func parseCallStyleToolCalls(content string) (string, []llm.ToolCall) {
+	matches := callStyleTool.FindAllStringSubmatchIndex(content, -1)
+	if len(matches) == 0 {
+		return content, nil
+	}
+	var calls []llm.ToolCall
+	seen := map[string]struct{}{}
+	for _, m := range matches {
+		name := content[m[2]:m[3]]
+		args := looseCallArgs(content[m[4]:m[5]])
+		key := name + "\x00" + string(args)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		calls = append(calls, llm.ToolCall{
+			ID:        fmt.Sprintf("fallback_call_%d", len(calls)+1),
+			Name:      name,
+			Arguments: args,
+		})
+	}
+	if len(calls) == 0 {
+		return content, nil
+	}
+	cleaned := callStyleTool.ReplaceAllString(content, "")
+	cleaned = strings.ReplaceAll(cleaned, "<|tool_call|>", "")
+	cleaned = strings.ReplaceAll(cleaned, "<|tool_call>", "")
+	cleaned = strings.ReplaceAll(cleaned, "<tool_call|>", "")
+	cleaned = strings.ReplaceAll(cleaned, "<tool_call>", "")
+	cleaned = strings.ReplaceAll(cleaned, "</tool_call>", "")
+	return strings.TrimSpace(cleaned), calls
+}
+
+func looseCallArgs(body string) json.RawMessage {
+	body = strings.TrimSpace(quoteSentinel.ReplaceAllString(body, `"`))
+	if body == "" {
+		return json.RawMessage(`{}`)
+	}
+	if json.Valid([]byte(body)) && strings.HasPrefix(body, "{") {
+		return json.RawMessage(body)
+	}
+	wrapped := "{" + body + "}"
+	quoted := looseJSONKey.ReplaceAllString(wrapped, `${1}"${2}"${3}`)
+	if json.Valid([]byte(quoted)) {
+		return json.RawMessage(quoted)
+	}
+	return json.RawMessage(`{}`)
 }
 
 type wireTool struct {

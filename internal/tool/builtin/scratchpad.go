@@ -26,6 +26,32 @@ func WithScratchpadSession(ctx context.Context, sessionID string) context.Contex
 	return context.WithValue(ctx, ScratchpadSessionKey, sessionID)
 }
 
+// RememberScratch stores a value for the session on ctx. Values longer than 8KB are clipped.
+func RememberScratch(ctx context.Context, key, value string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	if len(value) > 8*1024 {
+		value = value[:8*1024]
+	}
+	sessionID, _ := ctx.Value(ScratchpadSessionKey).(string)
+	if sessionID == "" {
+		sessionID = "default"
+	}
+	scratchpadMu.Lock()
+	defer scratchpadMu.Unlock()
+	sessionMap, exists := scratchpads[sessionID]
+	if !exists {
+		sessionMap = make(map[string]string)
+		scratchpads[sessionID] = sessionMap
+	}
+	if _, exists := sessionMap[key]; !exists && len(sessionMap) >= 100 {
+		return
+	}
+	sessionMap[key] = value
+}
+
 // CleanupScratchpad drops all in-memory keys for the specified session ID.
 func CleanupScratchpad(sessionID string) {
 	if sessionID == "" {

@@ -58,6 +58,11 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	}
 
 	ctx = builtin.WithBoard(ctx, builtin.NewBoard())
+	if sessionID, _ := ctx.Value(builtin.ScratchpadSessionKey).(string); strings.TrimSpace(sessionID) == "" {
+		sessionID = fmt.Sprintf("run-%d", time.Now().UnixNano())
+		ctx = builtin.WithScratchpadSession(ctx, sessionID)
+		defer builtin.CleanupScratchpad(sessionID)
+	}
 
 	ledger, err := budget.NewLedger(budget.Limits{
 		MaxTotalTokens:       e.cfg.TotalRunTokens,
@@ -386,6 +391,23 @@ func (e *Engine) executeMicroTask(
 			})
 		}
 
+		if len(resp.ToolCalls) == 0 && looksLikeToolMarkup(resp.Content) {
+			if !nudged {
+				nudged = true
+				observation = "The previous reply was a broken tool call, not an answer. Invoke the tool through the tool interface."
+				nudge = "Call the bound tool now."
+				continue
+			}
+			return TaskResult{
+				Task:       task,
+				Status:     "failed",
+				Output:     taskOutput("failed", "the model printed a tool call that could not be read", ""),
+				TokensUsed: tb.TokensUsed(),
+				ToolCalls:  toolCallsCount,
+				ToolTrace:  trace,
+			}, nil
+		}
+
 		if len(resp.ToolCalls) == 0 {
 			status, summary, artifact, kind := classifyAnswer(resp.Content)
 			if kind == "invalid" && repairs < repairLimit {
@@ -434,6 +456,24 @@ func (e *Engine) executeMicroTask(
 		if execErr == nil {
 			if herr := httpStatusFailure(tc.Name, rawOut); herr != nil {
 				execErr = herr
+			}
+		}
+		if execErr != nil && strings.Contains(execErr.Error(), "not permitted") {
+			if _, known := exactToolName(tc.Name, e.tools.Names()); known {
+				return TaskResult{
+					Task:       task,
+					Status:     "failed",
+					Output:     taskOutput("failed", "this step needs "+tc.Name, tc.Name),
+					Artifact:   tc.Name,
+					TokensUsed: tb.TokensUsed(),
+					ToolCalls:  toolCallsCount,
+					ToolTrace: append(trace, ToolTraceItem{
+						TaskID: task.ID,
+						Tool:   tc.Name,
+						Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
+						Error:  execErr.Error(),
+					}),
+				}, nil
 			}
 		}
 		var errStr string
@@ -546,6 +586,15 @@ func insertTasks(tasks []MicroTask, at int, kids []MicroTask) []MicroTask {
 	out = append(out, kids...)
 	out = append(out, tasks[at:]...)
 	return out
+}
+
+func looksLikeToolMarkup(content string) bool {
+	text := strings.ToLower(content)
+	if strings.Contains(text, "tool_call") || strings.Contains(text, "<|tool") {
+		return true
+	}
+	idx := strings.Index(text, "call:")
+	return idx >= 0 && strings.Contains(text[idx:], "{")
 }
 
 func looksLikeDeferredWork(content string) bool {

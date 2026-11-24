@@ -13,7 +13,7 @@ const (
 	maxBoundTools     = 3
 	maxStepSummary    = 180
 	maxStateGoalBytes = 240
-	maxObservation    = 800
+	maxObservation    = 4096
 )
 
 const workerSystemPrompt = `Execute only the active task. Call at most one bound tool, then stop.
@@ -90,7 +90,7 @@ func dependencyArtifacts(task MicroTask, done []TaskResult) string {
 		if strings.TrimSpace(text) == "" {
 			text = res.Output
 		}
-		text = clip(text, 400)
+		text = clip(text, 1500)
 		if text == "" {
 			continue
 		}

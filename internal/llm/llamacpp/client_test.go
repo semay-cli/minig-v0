@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,6 +230,29 @@ func TestCountTokensEndpointAndFallback(t *testing.T) {
 	est, err := c2.CountTokens(context.Background(), "local", []llm.Message{{Role: llm.RoleUser, Content: "hello world"}}, nil)
 	if err != nil || est <= 0 {
 		t.Fatalf("expected positive fallback token estimate, got (%d, %v)", est, err)
+	}
+}
+
+func TestParseLeakedCallSyntax(t *testing.T) {
+	content := "thinking: fetch the spec\n" +
+		"<|tool_call>call:web_fetch{url:<|“|>http://localhost:7500/blue_admin/docs/doc.json<|”|>}<tool_call|>" +
+		"<|tool_call>call:web_fetch{url:<|“|>http://localhost:7500/blue_admin/docs/doc.json<|”|>}<tool_call|>"
+	cleaned, calls := parseFallbackToolCalls(content)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(calls))
+	}
+	if calls[0].Name != "web_fetch" {
+		t.Fatalf("name %q", calls[0].Name)
+	}
+	var args map[string]string
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["url"] != "http://localhost:7500/blue_admin/docs/doc.json" {
+		t.Fatalf("url %q", args["url"])
+	}
+	if strings.Contains(cleaned, "call:web_fetch") || strings.Contains(cleaned, "tool_call") {
+		t.Fatalf("markup left in content: %q", cleaned)
 	}
 }
 
