@@ -67,7 +67,9 @@ func (e *Engine) workingGoal(ctx context.Context, ledger *budget.Ledger, goal st
 	if !ok {
 		return packet, nil
 	}
-	return "Next action: " + textutil.CompactWhitespace(next) + "\nBrief: " + textutil.CompactWhitespace(brief) + "\n" + workspaceFacts(e.cfg.WorkspaceRoot), nil
+	// The brief is the goal for every later slice. The first action is only a
+	// hint; making it the goal ended runs as soon as that one action succeeded.
+	return "Goal: " + textutil.CompactWhitespace(brief) + "\nFirst action: " + textutil.CompactWhitespace(next) + "\n" + workspaceFacts(e.cfg.WorkspaceRoot), nil
 }
 
 func parseBrief(raw string) (brief, next string, ok bool) {

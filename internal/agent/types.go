@@ -24,6 +24,8 @@ type MicroTask struct {
 	ForceBackground bool   `json:"-"`
 	// ForceProfile selects the UI generator depth for this prompt.
 	ForceProfile string `json:"-"`
+	// ForceBase is the discovered API base passed to generate_ui.
+	ForceBase string `json:"-"`
 	// NoFollow stops a continuation task from scheduling another plan.
 	NoFollow bool `json:"-"`
 }

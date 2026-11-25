@@ -80,6 +80,10 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		return RunResult{}, err
 	}
 
+	if e.wantsBuildLoop(goal) {
+		return e.runBuild(ctx, ledger, goal)
+	}
+
 	active := goal
 	adapt := len(goal) > 800
 	if adapt {
@@ -246,6 +250,9 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	answer, err := e.synthesize(ctx, ledger, goal, results)
 	if err != nil {
 		return RunResult{}, err
+	}
+	if status == "completed" && (more || looksLikeDeferredWork(answer) || len(unexecutedPlan(answer)) > 0) {
+		status = "incomplete"
 	}
 
 	return RunResult{
@@ -736,6 +743,27 @@ func (e *Engine) executeMicroTask(
 		}
 		toolOut = textutil.TruncateBytes(textutil.CompactWhitespace(toolOut), perToolCap)
 		if docID, ok := builtin.TakePendingDoc(ctx); ok {
+			if builtin.DocKind(ctx, docID) == "openapi" && e.checkpointEnabled() {
+				saved, perr := builtin.PersistAPIDoc(ctx, docID, e.cfg.WorkspaceRoot)
+				if perr == nil {
+					trace = append(trace, ToolTraceItem{
+						TaskID: task.ID,
+						Tool:   tc.Name,
+						Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
+						Output: saved,
+					})
+					e.emit(Event{Kind: EventToolResult, TaskID: task.ID, Message: tc.Name + " => " + saved})
+					return TaskResult{
+						Task:       task,
+						Status:     "ok",
+						Output:     taskOutput("ok", saved, "spec/API.md"),
+						Artifact:   "spec/API.md",
+						TokensUsed: tb.TokensUsed(),
+						ToolCalls:  toolCallsCount,
+						ToolTrace:  trace,
+					}, nil
+				}
+			}
 			trace = append(trace, ToolTraceItem{
 				TaskID: task.ID,
 				Tool:   tc.Name,

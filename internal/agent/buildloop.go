@@ -53,6 +53,10 @@ func (e *Engine) nextBuildTask(ctx context.Context, goal string, n int) (MicroTa
 	}
 	writeChecklist(root, ctx, goal)
 	url := firstURL(goal)
+	base := ""
+	if fileExists(root, filepath.Join("spec", "doc.json")) {
+		base = e.ensureAPIBase(ctx, root, url)
+	}
 	switch {
 	case !fileExists(root, filepath.Join("spec", "doc.json")):
 		if url == "" {
@@ -66,14 +70,15 @@ func (e *Engine) nextBuildTask(ctx context.Context, goal string, n int) (MicroTa
 			ForceCommand: "mkdir -p spec && curl -fsSL " + shellQuote(url) + " -o spec/doc.json",
 			ForceTimeout: 60,
 		}, true
-	case !profileMatches(root, profile):
+	case !profileMatches(root, profile) || (base != "" && envBase(root) != base):
 		return MicroTask{
 			ID:           fmt.Sprintf("b%d", n),
-			Goal:         "Generate the " + profile + " UI from spec/doc.json. Keep files that already match the spec and replace the UI when the prompt asks for more.",
-			DoneWhen:     ".minig/ui-profile is " + profile,
+			Goal:         "Generate the " + profile + " UI from spec/doc.json against API base " + firstNonEmpty(base, "(spec default)") + ".",
+			DoneWhen:     ".minig/ui-profile is " + profile + " and .env.example uses the API base",
 			Tools:        []string{"generate_ui"},
 			ForceCommand: "spec/doc.json",
 			ForceProfile: profile,
+			ForceBase:    base,
 		}, true
 	case !depsReady(root, profile):
 		return MicroTask{
@@ -81,8 +86,8 @@ func (e *Engine) nextBuildTask(ctx context.Context, goal string, n int) (MicroTa
 			Goal:         "Install npm dependencies.",
 			DoneWhen:     "node_modules/react exists",
 			Tools:        []string{"workspace_terminal"},
-			ForceCommand: "npm install",
-			ForceTimeout: 240,
+			ForceCommand: "npm install --no-audit --no-fund --prefer-offline",
+			ForceTimeout: 300,
 		}, true
 	case !builtin.HasVerified(ctx, "tsc"):
 		return MicroTask{
@@ -274,7 +279,7 @@ func prescribedArgs(task MicroTask) json.RawMessage {
 		if profile == "" {
 			profile = "base"
 		}
-		raw, err := json.Marshal(map[string]string{"spec_path": task.ForceCommand, "profile": profile})
+		raw, err := json.Marshal(map[string]string{"spec_path": task.ForceCommand, "profile": profile, "api_base_url": task.ForceBase})
 		if err != nil {
 			return json.RawMessage(`{}`)
 		}

@@ -53,6 +53,16 @@ func MarkVerified(ctx context.Context, name string) {
 	verifyMu.Unlock()
 }
 
+// ClearVerified forgets passed checks after files changed under them.
+func ClearVerified(ctx context.Context, names ...string) {
+	state := verifyBucket(ctx)
+	verifyMu.Lock()
+	defer verifyMu.Unlock()
+	for _, name := range names {
+		delete(state.flags, name)
+	}
+}
+
 // HasVerified reports whether a named check passed.
 func HasVerified(ctx context.Context, name string) bool {
 	state := verifyBucket(ctx)

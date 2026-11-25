@@ -28,7 +28,8 @@ func (t *generateUITool) Parameters() json.RawMessage {
 		"required": ["spec_path"],
 		"properties": {
 			"spec_path": {"type": "string", "description": "Workspace path to the OpenAPI JSON file, usually spec/doc.json"},
-			"profile": {"type": "string", "description": "base or enterprise. enterprise adds routing, forms, axios, and auth when the spec defines them."}
+			"profile": {"type": "string", "description": "base or enterprise. enterprise adds routing, forms, axios, and auth when the spec defines them."},
+			"api_base_url": {"type": "string", "description": "Origin plus any path prefix the API is served under, e.g. http://localhost:7500/api/v1. Defaults to the spec host and basePath."}
 		}
 	}`)
 }
@@ -38,8 +39,9 @@ func (t *generateUITool) Execute(ctx context.Context, rawArgs json.RawMessage) (
 		return "", err
 	}
 	var args struct {
-		SpecPath string `json:"spec_path"`
-		Profile  string `json:"profile"`
+		SpecPath   string `json:"spec_path"`
+		Profile    string `json:"profile"`
+		APIBaseURL string `json:"api_base_url"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return "", fmt.Errorf("parse generate_ui arguments: %w", err)
@@ -95,6 +97,15 @@ func (t *generateUITool) Execute(ctx context.Context, rawArgs json.RawMessage) (
 			files[rel] = content
 		}
 		wrote = "enterprise"
+	}
+	base := strings.TrimRight(strings.TrimSpace(args.APIBaseURL), "/")
+	if base == "" {
+		base = specBaseURL(doc)
+	}
+	if base != "" && base != defaultAPIBase {
+		for rel, content := range files {
+			files[rel] = strings.ReplaceAll(content, defaultAPIBase, base)
+		}
 	}
 	if err := t.writeFile(filepath.Join(".minig", "ui-profile"), wrote+"\n"); err != nil {
 		return "", err
@@ -708,3 +719,23 @@ function ServicePanel({ tagName, operations, token }: { tagName: string; operati
   )
 }
 `
+
+// defaultAPIBase is the origin baked into the templates; generate_ui replaces
+// it with the real API base.
+const defaultAPIBase = "http://localhost:7500"
+
+// specBaseURL builds scheme://host/basePath when the spec declares a host.
+func specBaseURL(doc map[string]any) string {
+	host, _ := doc["host"].(string)
+	if strings.TrimSpace(host) == "" {
+		return ""
+	}
+	scheme := "http"
+	if schemes, _ := doc["schemes"].([]any); len(schemes) > 0 {
+		if first, _ := schemes[0].(string); first != "" {
+			scheme = first
+		}
+	}
+	basePath, _ := doc["basePath"].(string)
+	return strings.TrimRight(scheme+"://"+host+"/"+strings.Trim(basePath, "/"), "/")
+}

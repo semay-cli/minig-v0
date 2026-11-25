@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
+	"github.com/semay-cli/minig-v0/internal/checkpoint"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/safety"
@@ -490,7 +491,9 @@ func TestUnexecutedPlanItems(t *testing.T) {
 	}
 }
 
-func TestBuildGoalContinuesAfterProse(t *testing.T) {
+// A UI build goal with a spec URL is driven by the Go checklist. Model prose
+// never counts as completion, and the checklist steps run without model calls.
+func TestBuildGoalRunsChecklistNotProse(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Default()
 	cfg.WorkspaceRoot = root
@@ -522,7 +525,8 @@ func TestBuildGoalContinuesAfterProse(t *testing.T) {
 	for i := range responses {
 		responses[i] = llm.ChatResponse{Content: "I will build a responsive UI using tailwind and then stop."}
 	}
-	eng, err := NewEngine(cfg, &llm.MockProvider{Responses: responses}, reg, nil)
+	mock := &llm.MockProvider{Responses: responses}
+	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,13 +536,22 @@ func TestBuildGoalContinuesAfterProse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.Status == "completed" {
-		t.Fatalf("prose was treated as completion: %s", res.Answer)
+		t.Fatalf("an unfinished checklist was reported complete: %s", res.Answer)
 	}
-	if len(res.Tasks) < 2 {
-		t.Fatalf("expected the plan to be executed, got %d tasks", len(res.Tasks))
+	if len(res.Tasks) != 2 || res.Tasks[0].Task.Tools[0] != "workspace_terminal" || res.Tasks[1].Task.Tools[0] != "generate_ui" {
+		t.Fatalf("checklist steps = %+v", res.Tasks)
 	}
-	if _, err := os.Stat(filepath.Join(root, "src", "App.tsx")); err == nil {
-		t.Fatal("a planning sentence generated a UI page")
+	if _, err := os.Stat(filepath.Join(root, "spec", "doc.json")); err != nil {
+		t.Fatal("spec was not downloaded")
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "App.tsx")); err != nil {
+		t.Fatal("the checklist did not generate the UI")
+	}
+	if len(mock.Requests) != 0 {
+		t.Fatalf("deterministic steps made %d model calls", len(mock.Requests))
+	}
+	if st := checkpoint.Load(root); len(st.Pending) == 0 {
+		t.Fatalf("unfinished build left no pending milestone: %+v", st)
 	}
 }
 
