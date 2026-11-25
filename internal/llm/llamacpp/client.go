@@ -23,7 +23,7 @@ const (
 	MaxMessages        = 64
 	MaxMessageBytes    = 32 * 1024
 	MaxPromptBytes     = 64 * 1024
-	MaxOutputTokens    = 4096
+	MaxOutputTokens    = 8192
 	DefaultOutputToken = 1024
 	MaxResponseBytes   = 1 << 20
 	MaxMetadataBytes   = 64 * 1024
@@ -35,6 +35,17 @@ type Client struct {
 	apiKey      string
 	allowRemote bool
 	http        *http.Client
+	// timeout bounds health and token calls. A chat call gets timeout plus a
+	// per-token allowance, because a non-streamed reply arrives only when the
+	// whole generation is done.
+	timeout time.Duration
+}
+
+// perTokenAllowance is the extra deadline per requested output token.
+const perTokenAllowance = 60 * time.Millisecond
+
+func (c *Client) chatDeadline(maxTokens int) time.Duration {
+	return c.timeout + time.Duration(maxTokens)*perTokenAllowance
 }
 
 // NewClient constructs a bounded HTTP client for llama-server without authentication.
@@ -55,8 +66,8 @@ func NewClientWithAuth(rawURL, apiKey string, timeout time.Duration, allowRemote
 		baseURL:     baseURL,
 		apiKey:      strings.TrimSpace(apiKey),
 		allowRemote: allowRemote,
+		timeout:     timeout,
 		http: &http.Client{
-			Timeout: timeout,
 			Transport: &http.Transport{
 				Proxy:                  nil,
 				DisableCompression:     true,
@@ -66,7 +77,6 @@ func NewClientWithAuth(rawURL, apiKey string, timeout time.Duration, allowRemote
 				MaxIdleConnsPerHost:    4,
 				IdleConnTimeout:        30 * time.Second,
 				TLSHandshakeTimeout:    2 * time.Second,
-				ResponseHeaderTimeout:  timeout,
 				ExpectContinueTimeout:  time.Second,
 				MaxResponseHeaderBytes: 16 * 1024,
 			},
@@ -86,6 +96,8 @@ func (c *Client) Close() {
 
 // CheckHealth verifies that llama-server is reachable and ready via /health or /props.
 func (c *Client) CheckHealth(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	// Try /health first
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
 	if err != nil {
@@ -130,6 +142,8 @@ func (c *Client) CheckHealth(ctx context.Context) error {
 // CountTokens queries llama.cpp's /v1/chat/completions/input_tokens endpoint and
 // falls back to local estimation if the server build does not expose that route.
 func (c *Client) CountTokens(ctx context.Context, model string, messages []llm.Message, tools []llm.ToolSpec) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	if strings.TrimSpace(model) == "" {
 		return 0, errors.New("model must not be empty")
 	}
@@ -219,6 +233,8 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 	if input.Temperature < 0 || input.Temperature > 2 {
 		return llm.ChatResponse{}, errors.New("temperature must be between 0 and 2")
 	}
+	ctx, cancel := context.WithTimeout(ctx, c.chatDeadline(maxTokens))
+	defer cancel()
 
 	wireMsgs, err := toWireMessages(input.Messages)
 	if err != nil {

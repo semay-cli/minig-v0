@@ -80,8 +80,10 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		return RunResult{}, err
 	}
 
-	if e.wantsBuildLoop(goal) {
-		return e.runBuild(ctx, ledger, goal)
+	if e.wantsAuthorLoop(goal) {
+		res, err := e.runAuthor(ctx, ledger, goal)
+		res.Stats = ledger.Stats()
+		return res, err
 	}
 
 	active := goal

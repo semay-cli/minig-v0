@@ -1,0 +1,282 @@
+package agent
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+)
+
+// agentPlan is the model's own plan for a large build. The model writes the
+// milestones and, when each milestone starts, its steps. Go only stores the
+// plan, runs the steps, and enforces the checks.
+type agentPlan struct {
+	GoalHash   string      `json:"goal_hash"`
+	APIBase    string      `json:"api_base"`
+	Notes      string      `json:"notes"`
+	Milestones []milestone `json:"milestones"`
+}
+
+type milestone struct {
+	ID       string      `json:"id"`
+	Title    string      `json:"title"`
+	Goal     string      `json:"goal"`
+	Services []string    `json:"services,omitempty"`
+	Status   string      `json:"status"` // pending | active | done | attention
+	Steps    []agentStep `json:"steps,omitempty"`
+	Expanded bool        `json:"expanded"`
+	Reviewed bool        `json:"reviewed"`
+	Note     string      `json:"note,omitempty"`
+}
+
+type agentStep struct {
+	ID       string   `json:"id"`
+	Type     string   `json:"type"` // command | file
+	Path     string   `json:"path,omitempty"`
+	Command  string   `json:"command,omitempty"`
+	Purpose  string   `json:"purpose"`
+	Deps     []string `json:"deps,omitempty"`
+	Status   string   `json:"status"` // pending | done | failed | attention
+	Attempts int      `json:"attempts,omitempty"`
+	Note     string   `json:"note,omitempty"`
+}
+
+// Check commands are variables so tests can run the loop without npm.
+var (
+	tscCommand   = "npx tsc -p tsconfig.app.json --noEmit --pretty false"
+	buildCommand = "npm run build"
+	lintCommand  = "npm run lint"
+)
+
+func agentPlanPath(root string) string { return filepath.Join(root, ".minig", "plan.json") }
+
+func loadAgentPlan(root string) (*agentPlan, bool) {
+	raw, err := os.ReadFile(agentPlanPath(root))
+	if err != nil {
+		return nil, false
+	}
+	var p agentPlan
+	if json.Unmarshal(raw, &p) != nil || len(p.Milestones) == 0 {
+		return nil, false
+	}
+	return &p, true
+}
+
+func saveAgentPlan(root string, p *agentPlan) error {
+	if err := os.MkdirAll(filepath.Join(root, ".minig"), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(agentPlanPath(root), append(raw, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(root, "TODO.md"), []byte(p.todo()), 0o644)
+}
+
+func (p *agentPlan) todo() string {
+	var buf strings.Builder
+	done := 0
+	for _, m := range p.Milestones {
+		if m.Status == "done" {
+			done++
+		}
+	}
+	fmt.Fprintf(&buf, "# TODO\n\nPlan written by the local model. Milestones done: %d/%d\napi base: %s\n", done, len(p.Milestones), p.APIBase)
+	if p.Notes != "" {
+		buf.WriteString("\n## Architecture notes\n\n" + p.Notes + "\n")
+	}
+	for _, m := range p.Milestones {
+		fmt.Fprintf(&buf, "\n## [%s] %s — %s\n\n%s\n", mark(m.Status), m.ID, m.Title, m.Goal)
+		if len(m.Services) > 0 {
+			buf.WriteString("services: " + strings.Join(m.Services, ", ") + "\n")
+		}
+		if m.Note != "" && m.Status != "done" {
+			buf.WriteString("note: " + clip(m.Note, 200) + "\n")
+		}
+		for _, s := range m.Steps {
+			line := fmt.Sprintf("- [%s] %s", mark(s.Status), s.label())
+			if s.Note != "" && s.Status != "done" {
+				line += " — " + clip(s.Note, 120)
+			}
+			buf.WriteString(line + "\n")
+		}
+	}
+	return buf.String()
+}
+
+func mark(status string) string {
+	switch status {
+	case "done":
+		return "x"
+	case "attention", "failed":
+		return "!"
+	case "active":
+		return "~"
+	default:
+		return " "
+	}
+}
+
+func (s agentStep) label() string {
+	if s.Type == "command" {
+		return "$ " + s.Command
+	}
+	return s.Path
+}
+
+func (p *agentPlan) done() bool {
+	for _, m := range p.Milestones {
+		if m.Status != "done" {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *agentPlan) open(n int) []string {
+	var out []string
+	for _, m := range p.Milestones {
+		if m.Status != "done" && len(out) < n {
+			out = append(out, m.ID+" "+m.Title)
+		}
+	}
+	return out
+}
+
+// stepFor finds the planned step that writes a path, across milestones.
+func (p *agentPlan) stepFor(file string) (agentStep, bool) {
+	for i := len(p.Milestones) - 1; i >= 0; i-- {
+		for _, s := range p.Milestones[i].Steps {
+			if s.Type == "file" && s.Path == file {
+				return s, true
+			}
+		}
+	}
+	return agentStep{}, false
+}
+
+// --- parsing model plans ---
+
+type rawMilestones struct {
+	Notes      string `json:"notes"`
+	Milestones []struct {
+		ID       string   `json:"id"`
+		Title    string   `json:"title"`
+		Goal     string   `json:"goal"`
+		Services []string `json:"services"`
+	} `json:"milestones"`
+}
+
+type rawSteps struct {
+	Complete *bool `json:"complete"`
+	Steps    []struct {
+		Type    string   `json:"type"`
+		Path    string   `json:"path"`
+		Command string   `json:"command"`
+		Purpose string   `json:"purpose"`
+		Deps    []string `json:"deps"`
+	} `json:"steps"`
+}
+
+func parseMilestones(raw string, services []string) (string, []milestone, bool) {
+	obj, ok := extractJSONObject(raw)
+	if !ok {
+		return "", nil, false
+	}
+	var r rawMilestones
+	if json.Unmarshal([]byte(obj), &r) != nil || len(r.Milestones) == 0 {
+		return "", nil, false
+	}
+	known := map[string]string{}
+	for _, s := range services {
+		known[strings.ToLower(s)] = s
+	}
+	var out []milestone
+	for i, m := range r.Milestones {
+		title := strings.TrimSpace(m.Title)
+		if title == "" {
+			continue
+		}
+		ms := milestone{ID: fmt.Sprintf("m%d", i+1), Title: title, Goal: strings.TrimSpace(m.Goal), Status: "pending"}
+		for _, s := range m.Services {
+			if name, ok := known[strings.ToLower(strings.TrimSpace(s))]; ok {
+				ms.Services = append(ms.Services, name)
+			}
+		}
+		out = append(out, ms)
+	}
+	return strings.TrimSpace(r.Notes), out, len(out) > 0
+}
+
+// missingServices lists services that no milestone covers.
+func missingServices(ms []milestone, services []string) []string {
+	covered := map[string]bool{}
+	for _, m := range ms {
+		for _, s := range m.Services {
+			covered[s] = true
+		}
+	}
+	var out []string
+	for _, s := range services {
+		if !covered[s] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parseSteps(raw, prefix string) ([]agentStep, *bool, bool) {
+	obj, ok := extractJSONObject(raw)
+	if !ok {
+		return nil, nil, false
+	}
+	var r rawSteps
+	if json.Unmarshal([]byte(obj), &r) != nil {
+		return nil, nil, false
+	}
+	var out []agentStep
+	for _, s := range r.Steps {
+		st := agentStep{Type: strings.ToLower(strings.TrimSpace(s.Type)), Purpose: strings.TrimSpace(s.Purpose), Status: "pending"}
+		switch st.Type {
+		case "command":
+			st.Command = strings.TrimSpace(s.Command)
+			if st.Command == "" {
+				continue
+			}
+		case "file":
+			p, ok := cleanRelPath(s.Path)
+			if !ok {
+				continue
+			}
+			st.Path = p
+			for _, d := range s.Deps {
+				if dp, ok := cleanRelPath(d); ok && dp != p {
+					st.Deps = append(st.Deps, dp)
+				}
+			}
+		default:
+			continue
+		}
+		st.ID = fmt.Sprintf("%s.s%d", prefix, len(out)+1)
+		out = append(out, st)
+	}
+	return out, r.Complete, true
+}
+
+// cleanRelPath keeps a step inside the project.
+func cleanRelPath(p string) (string, bool) {
+	p = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p), "./"))
+	if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "\\") {
+		return "", false
+	}
+	p = path.Clean(p)
+	if p == "." || strings.HasPrefix(p, "..") || strings.HasPrefix(p, ".minig") || strings.HasPrefix(p, "node_modules") {
+		return "", false
+	}
+	return p, true
+}

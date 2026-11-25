@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
-	"github.com/semay-cli/minig-v0/internal/checkpoint"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/safety"
@@ -491,16 +490,16 @@ func TestUnexecutedPlanItems(t *testing.T) {
 	}
 }
 
-// A UI build goal with a spec URL is driven by the Go checklist. Model prose
-// never counts as completion, and the checklist steps run without model calls.
-func TestBuildGoalRunsChecklistNotProse(t *testing.T) {
+// A UI build goal with a spec URL is planned by the model: it writes the
+// milestones, expands each one into steps, writes every file, and reviews the
+// milestone. Prose is never accepted as a file.
+func TestBuildGoalIsPlannedAndWrittenByTheModel(t *testing.T) {
 	root := t.TempDir()
 	cfg := config.Default()
 	cfg.WorkspaceRoot = root
 	cfg.AllowWrite = true
-	cfg.MaxMicroTasks = 2
-	cfg.MaxStepsPerTask = 6
-	cfg.TotalRunTokens = 100000
+	cfg.MaxMicroTasks = 10
+	cfg.TotalRunTokens = 500000
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -517,15 +516,20 @@ func TestBuildGoalRunsChecklistNotProse(t *testing.T) {
 	}
 	spec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"swagger":"2.0","paths":{"/widgets":{"get":{"tags":["Widgets"],"summary":"List widgets","parameters":[{"name":"page","in":"query","required":true}]}}}}`))
+		_, _ = w.Write([]byte(`{"swagger":"2.0","paths":{"/widgets":{"get":{"tags":["Widgets"],"summary":"List widgets","parameters":[{"name":"page","in":"query","required":true,"type":"integer"}],"responses":{"200":{"schema":{"$ref":"#/definitions/common.ResponsePagination-any"}}}}}},"definitions":{"common.ResponsePagination-any":{"properties":{"data":{},"total":{"type":"integer"}}}}}`))
 	}))
 	defer spec.Close()
 
-	responses := make([]llm.ChatResponse, 8)
-	for i := range responses {
-		responses[i] = llm.ChatResponse{Content: "I will build a responsive UI using tailwind and then stop."}
-	}
-	mock := &llm.MockProvider{Responses: responses}
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"notes":"src/lib holds the axios client","milestones":[{"title":"Setup","goal":"project exists","services":[]},{"title":"Widgets","goal":"widgets list works","services":["Widgets"]}]}`},
+		{Content: `{"steps":[{"type":"command","command":"true","purpose":"prepare"},{"type":"file","path":"src/lib/a.ts","purpose":"export const a = 1"}]}`},
+		{Content: "I will build a responsive UI using tailwind and then stop."},
+		{Content: "```ts\nexport const a = 1\n```"},
+		{Content: `{"complete":true}`},
+		{Content: `{"steps":[{"type":"file","path":"src/features/widgets/api.ts","purpose":"widgets list api","deps":["src/lib/a.ts"]}]}`},
+		{Content: "```ts\nexport const listWidgets = () => 1\n```"},
+		{Content: `{"complete":true}`},
+	}}
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -536,22 +540,27 @@ func TestBuildGoalRunsChecklistNotProse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if res.Status == "completed" {
-		t.Fatalf("an unfinished checklist was reported complete: %s", res.Answer)
+		t.Fatalf("release gates were skipped: %s", res.Answer)
 	}
-	if len(res.Tasks) != 2 || res.Tasks[0].Task.Tools[0] != "workspace_terminal" || res.Tasks[1].Task.Tools[0] != "generate_ui" {
-		t.Fatalf("checklist steps = %+v", res.Tasks)
+	if !strings.Contains(mock.Requests[0].Messages[0].Content, "You are the lead architect") {
+		t.Fatalf("first call is not the architect: %s", mock.Requests[0].Messages[0].Content)
 	}
-	if _, err := os.Stat(filepath.Join(root, "spec", "doc.json")); err != nil {
-		t.Fatal("spec was not downloaded")
+	plan, ok := loadAgentPlan(root)
+	if !ok || len(plan.Milestones) != 2 || plan.Milestones[0].Status != "done" || plan.Milestones[1].Status != "done" {
+		t.Fatalf("plan = %+v", plan)
 	}
-	if _, err := os.Stat(filepath.Join(root, "src", "App.tsx")); err != nil {
-		t.Fatal("the checklist did not generate the UI")
+	if plan.Milestones[0].Steps[1].Attempts != 2 {
+		t.Fatalf("prose reply was not retried: %+v", plan.Milestones[0].Steps[1])
 	}
-	if len(mock.Requests) != 0 {
-		t.Fatalf("deterministic steps made %d model calls", len(mock.Requests))
+	if raw, _ := os.ReadFile(filepath.Join(root, "src", "lib", "a.ts")); string(raw) != "export const a = 1\n" {
+		t.Fatalf("a.ts = %q", raw)
 	}
-	if st := checkpoint.Load(root); len(st.Pending) == 0 {
-		t.Fatalf("unfinished build left no pending milestone: %+v", st)
+	widgetPrompt := mock.Requests[6].Messages[1].Content
+	if !strings.Contains(widgetPrompt, "GET /widgets") || !strings.Contains(widgetPrompt, "export const a = 1") {
+		t.Fatalf("file prompt lacks contract or dep exports: %s", widgetPrompt)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".minig", "ui-profile")); err == nil {
+		t.Fatal("a template generator ran")
 	}
 }
 
