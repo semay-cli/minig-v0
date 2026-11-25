@@ -191,8 +191,8 @@ func TestWebFetchOpenAPIIndex(t *testing.T) {
 					"tags":    []string{"Apps"},
 					"summary": "Get Apps",
 					"parameters": []map[string]any{
-						{"name": "page", "in": "query", "required": true},
-						{"name": "name", "in": "query"},
+						{"name": "page", "in": "query", "type": "integer", "required": true},
+						{"name": "name", "in": "query", "type": "string"},
 					},
 				},
 			},
@@ -208,22 +208,20 @@ func TestWebFetchOpenAPIIndex(t *testing.T) {
 
 	ctx := WithScratchpadSession(context.Background(), "api-index-test")
 	defer CleanupScratchpad("api-index-test")
+	defer CleanupDocs("api-index-test")
 	out, err := (&webFetchTool{}).Execute(ctx, json.RawMessage(`{"url":"`+server.URL+`/doc.json"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "GET /blue_admin/app Get Apps [page*,name]") {
-		t.Fatalf("index missing endpoint: %s", out)
+	if !strings.Contains(out, "GET /blue_admin/app") || !strings.Contains(out, "page:integer query required") || !strings.Contains(out, "name:string query") {
+		t.Fatalf("endpoint was not kept whole: %s", out)
 	}
-	if !strings.Contains(out, "api_index") {
-		t.Fatalf("scratchpad hint missing: %s", out)
-	}
-	pad, err := (&sessionScratchpadTool{}).Execute(ctx, json.RawMessage(`{"operation":"get","key":"api_index"}`))
+	read, err := (&jsonDocTool{}).Execute(ctx, json.RawMessage(`{"operation":"read","tag":"Apps"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(pad, "GET /blue_admin/app") {
-		t.Fatalf("scratchpad missing index: %s", pad)
+	if !strings.Contains(read, "GET /blue_admin/app") || !strings.Contains(read, "complete: true") {
+		t.Fatalf("json_doc missing endpoint: %s", read)
 	}
 }
 

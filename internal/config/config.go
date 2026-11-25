@@ -195,11 +195,11 @@ func (c *Config) Validate() error {
 		c.WorkspaceRoot = absRoot
 	}
 
-	if c.MaxMicroTasks < 1 || c.MaxMicroTasks > 64 {
-		return fmt.Errorf("max micro-tasks must be between 1 and 64, got %d", c.MaxMicroTasks)
+	if c.MaxMicroTasks < 1 || c.MaxMicroTasks > 80 {
+		return fmt.Errorf("max micro-tasks must be between 1 and 80, got %d", c.MaxMicroTasks)
 	}
-	if c.MaxStepsPerTask < 1 || c.MaxStepsPerTask > 16 {
-		return fmt.Errorf("max steps per task must be between 1 and 16, got %d", c.MaxStepsPerTask)
+	if c.MaxStepsPerTask < 1 || c.MaxStepsPerTask > 48 {
+		return fmt.Errorf("max steps per task must be between 1 and 48, got %d", c.MaxStepsPerTask)
 	}
 	if c.TaskContextTokens < 256 {
 		return fmt.Errorf("task context tokens must be at least 256, got %d", c.TaskContextTokens)

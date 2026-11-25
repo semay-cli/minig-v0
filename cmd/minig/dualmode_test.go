@@ -291,6 +291,9 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 	if !strings.Contains(blob, "session/update") || !strings.Contains(blob, "hello from workspace") {
 		t.Fatalf("missing streamed session updates: %s", blob)
 	}
+	if !strings.Contains(blob, "available_commands_update") || !strings.Contains(blob, "\"tools\"") {
+		t.Fatalf("slash commands were not advertised: %s", blob)
+	}
 }
 
 func TestMCPExposesBuiltinTools(t *testing.T) {

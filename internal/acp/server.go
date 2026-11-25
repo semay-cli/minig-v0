@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/agent"
+	"github.com/semay-cli/minig-v0/internal/command"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/safety"
@@ -152,9 +153,11 @@ func (s *Server) handle(ctx context.Context, msg inbound) {
 					"audio":           false,
 					"embeddedContext": true,
 				},
+				"availableCommands": command.Advertised(),
 			},
-			"agentInfo":   map[string]any{"name": "minig", "version": "0.1.0"},
-			"authMethods": []any{},
+			"availableCommands": command.Advertised(),
+			"agentInfo":         map[string]any{"name": "minig", "version": "0.1.0"},
+			"authMethods":       []any{},
 		})
 	case "session/new":
 		cwd := s.cfg.WorkspaceRoot
@@ -173,7 +176,14 @@ func (s *Server) handle(ctx context.Context, msg inbound) {
 		s.sessMu.Lock()
 		s.sessions[id] = &session{id: id, cwd: cwd}
 		s.sessMu.Unlock()
-		_ = s.reply(msg.ID, map[string]any{"sessionId": id})
+		_ = s.reply(msg.ID, map[string]any{
+			"sessionId":         id,
+			"availableCommands": command.Advertised(),
+		})
+		s.notifyUpdate(id, map[string]any{
+			"sessionUpdate":     "available_commands_update",
+			"availableCommands": command.Advertised(),
+		})
 	case "session/prompt":
 		s.prompt(ctx, msg)
 	case "session/cancel":
@@ -233,11 +243,21 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 		_ = s.reply(msg.ID, map[string]any{"stopReason": "cancelled"})
 		return
 	}
+	if command.IsSlash(text) {
+		reply := command.Execute(text, s.commandEnv(reg, params.SessionID))
+		s.notifyUpdate(params.SessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": reply},
+		})
+		_ = s.reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+		return
+	}
 
 	s.capMu.Lock()
 	caps := s.caps
 	s.capMu.Unlock()
 	runCtx := builtin.WithEditorDelegate(pctx, &ideDelegate{srv: s, sessionID: params.SessionID, caps: caps})
+	runCtx = builtin.WithScratchpadSession(runCtx, params.SessionID)
 
 	eng, err := agent.NewEngine(s.cfg, s.provider, reg, agent.ObserverFunc(func(ev agent.Event) {
 		s.onEvent(params.SessionID, ev)
@@ -265,6 +285,23 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 		})
 	}
 	_ = s.reply(msg.ID, map[string]any{"stopReason": "end_turn"})
+}
+
+func (s *Server) commandEnv(reg *tool.Registry, sessionID string) command.Env {
+	listed := make([]command.Tool, 0)
+	for _, item := range reg.MCPDescriptors() {
+		listed = append(listed, command.Tool{Name: item.Name, Description: item.Description, Schema: item.InputSchema})
+	}
+	return command.Env{
+		Workspace: s.cfg.WorkspaceRoot,
+		Model:     s.cfg.Model,
+		LlamaURL:  s.cfg.LlamaURL,
+		Tools:     listed,
+		Clear: func() {
+			builtin.CleanupScratchpad(sessionID)
+			builtin.CleanupDocs(sessionID)
+		},
+	}
 }
 
 func (s *Server) onEvent(sessionID string, ev agent.Event) {

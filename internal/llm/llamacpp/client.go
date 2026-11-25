@@ -202,6 +202,10 @@ func (c *Client) CountTokens(ctx context.Context, model string, messages []llm.M
 
 // Chat executes a non-streaming completion against /v1/chat/completions.
 func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatResponse, error) {
+	return c.complete(ctx, input, true)
+}
+
+func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThinking bool) (llm.ChatResponse, error) {
 	if strings.TrimSpace(input.Model) == "" {
 		return llm.ChatResponse{}, errors.New("model must not be empty")
 	}
@@ -243,6 +247,11 @@ func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatRespo
 	}
 	if len(input.ResponseFormat) > 0 {
 		requestPayload["response_format"] = input.ResponseFormat
+	}
+	// Small local models spend the whole token budget in a thinking trace and
+	// never emit the tool call or the JSON plan. Ask the template to skip it.
+	if quietThinking {
+		requestPayload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
 
 	body, err := json.Marshal(requestPayload)
@@ -287,10 +296,16 @@ func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatRespo
 		return llm.ChatResponse{}, fmt.Errorf("chat response exceeds %d bytes", MaxResponseBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
-		if resp.StatusCode == http.StatusBadRequest && len(input.ResponseFormat) > 0 {
-			// Older llama.cpp builds reject response_format. Retry once without it.
-			input.ResponseFormat = nil
-			return c.Chat(ctx, input)
+		if resp.StatusCode == http.StatusBadRequest {
+			msg := strings.ToLower(extractErrorMessage(respBody) + " " + string(respBody))
+			if quietThinking && (strings.Contains(msg, "chat_template") || strings.Contains(msg, "enable_thinking")) {
+				return c.complete(ctx, input, false)
+			}
+			if len(input.ResponseFormat) > 0 {
+				// Older llama.cpp builds reject response_format. Retry once without it.
+				input.ResponseFormat = nil
+				return c.complete(ctx, input, quietThinking)
+			}
 		}
 		return llm.ChatResponse{}, fmt.Errorf("chat endpoint returned %s: %s", resp.Status, extractErrorMessage(respBody))
 	}

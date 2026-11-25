@@ -254,7 +254,7 @@ minig "List the user tables and describe public.users"
 
 `git` actions are `status`, `diff`, `log`, `show`, `blame`, and `branch`. With writes: `add`, `commit`, and `checkout`. History rewrites and force-push are not provided.
 
-External MCP is for tools minig does not ship. Discovered tools are namespaced `mcp_<server>_<tool>`.
+External MCP is for tools minig does not ship. Discovered tools are namespaced `mcp__<server>__<tool>`.
 
 ### Extra servers
 

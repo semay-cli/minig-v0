@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
+	"github.com/semay-cli/minig-v0/internal/checkpoint"
 )
 
 // MicroTask represents one atomic unit of work with scoped tool access.
@@ -14,6 +15,17 @@ type MicroTask struct {
 	Tools     []string `json:"tools,omitempty"`
 	DoneWhen  string   `json:"done_when,omitempty"`
 	Depth     int      `json:"-"`
+	// DocID and DocFrom continue an ingested document that did not fit in one step.
+	DocID   string `json:"-"`
+	DocFrom int    `json:"-"`
+	// ForceCommand is run when a build step must not stop on plain text.
+	ForceCommand    string `json:"-"`
+	ForceTimeout    int    `json:"-"`
+	ForceBackground bool   `json:"-"`
+	// ForceProfile selects the UI generator depth for this prompt.
+	ForceProfile string `json:"-"`
+	// NoFollow stops a continuation task from scheduling another plan.
+	NoFollow bool `json:"-"`
 }
 
 // ToolTraceItem records a single tool invocation for telemetry and microservice consumers.
@@ -47,6 +59,8 @@ type RunResult struct {
 	Planned          int             `json:"planned"`
 	ToolTrace        []ToolTraceItem `json:"tool_trace,omitempty"`
 	DurationMs       int64           `json:"duration_ms,omitempty"`
+	// Verification is the Verifier verdict when the run changed files.
+	Verification *checkpoint.Verification `json:"verification,omitempty"`
 }
 
 // RunConfig contains per-request execution parameters.

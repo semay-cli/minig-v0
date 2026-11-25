@@ -49,6 +49,8 @@ func registerShared(reg *tool.Registry) error {
 		&webFetchTool{},
 		&docExtractTool{},
 		&sessionScratchpadTool{},
+		&jsonDocTool{},
+		&finishTaskTool{},
 		&thinkTool{},
 		&planTool{},
 		&listToolsTool{reg: reg},
@@ -97,6 +99,7 @@ func RegisterAll(reg *tool.Registry, ws *safety.Workspace, allowWrite bool) erro
 			&createFileTool{ws: ws},
 			&mkdirTool{ws: ws},
 			&workspaceTerminalTool{ws: ws},
+			&generateUITool{ws: ws},
 		)
 	}
 	for _, t := range tools {

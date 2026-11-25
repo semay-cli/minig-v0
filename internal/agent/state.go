@@ -13,13 +13,16 @@ const (
 	maxBoundTools     = 3
 	maxStepSummary    = 180
 	maxStateGoalBytes = 240
-	maxObservation    = 4096
+	maxObservation    = 8192
 )
 
-const workerSystemPrompt = `Execute only the active task. Call at most one bound tool, then stop.
-Finish with JSON only: {"status":"ok","summary":"one sentence","artifact":"fact the next step needs"}
-status is "ok" or "failed". To request a tool that is not bound, set status to "failed" and set artifact to that tool's exact name.
-Do not plan later steps.`
+const workerSystemPrompt = `Do the active task in one step.
+If a tool is bound, call it immediately. Do not describe the call in reasoning.
+After the tool result arrives, answer in one sentence and stop. Do not call the tool again.
+If no tool is bound and the user asked a question, answer in prose.
+Do not call generate_ui. Read the existing file or change one file yourself.
+JSON when a tool ran: {"status":"ok","summary":"one sentence","artifact":"fact the next step needs"}
+status is "ok" or "failed". A sentence about later work is not a result.`
 
 const taskContractSchema = `{
 	"type": "object",
@@ -40,8 +43,11 @@ func (e *Engine) toolIndex() string {
 	return strings.TrimRight(buf.String(), "\n")
 }
 
-func renderTaskPrompt(goal string, task MicroTask, done []TaskResult, observation, toolIndex, nudge string) string {
+func renderTaskPrompt(goal string, task MicroTask, done []TaskResult, observation, toolIndex, nudge, checklist string) string {
 	var buf strings.Builder
+	if item := checklistFocus(checklist); item != "" {
+		fmt.Fprintf(&buf, "next_checklist_item: %s\n", clip(item, maxStateGoalBytes))
+	}
 	fmt.Fprintf(&buf, "current_goal: %s\n", clip(goal, maxStateGoalBytes))
 	fmt.Fprintf(&buf, "active_task: [%s] %s\n", task.ID, clip(task.Goal, maxStateGoalBytes))
 	if strings.TrimSpace(task.DoneWhen) != "" {
@@ -73,6 +79,16 @@ func renderTaskPrompt(goal string, task MicroTask, done []TaskResult, observatio
 		fmt.Fprintf(&buf, "available_tools_summary:\n%s\n", toolIndex)
 	}
 	return buf.String()
+}
+
+func checklistFocus(raw string) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "- [ ]") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "- [ ]"))
+		}
+	}
+	return ""
 }
 
 func dependencyArtifacts(task MicroTask, done []TaskResult) string {

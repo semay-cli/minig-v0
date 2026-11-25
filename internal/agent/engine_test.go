@@ -3,11 +3,15 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/semay-cli/minig-v0/internal/budget"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/safety"
@@ -278,5 +282,297 @@ func TestEngineRunWithConfigAndSchemaEnforcement(t *testing.T) {
 	}
 	if res.ToolTrace[0].Tool != "observability_http" {
 		t.Errorf("expected ToolTrace[0].Tool to be 'observability_http', got %q", res.ToolTrace[0].Tool)
+	}
+}
+
+func TestWalkDocumentVisitsEveryPage(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	ctx := builtin.WithScratchpadSession(context.Background(), "walk-doc")
+	t.Cleanup(func() {
+		builtin.CleanupDocs("walk-doc")
+		builtin.CleanupScratchpad("walk-doc")
+	})
+	paths := map[string]any{}
+	for i := 0; i < 8; i++ {
+		paths[fmt.Sprintf("/items/%d", i)] = map[string]any{
+			"get": map[string]any{
+				"tags":    []string{"Items"},
+				"summary": strings.Repeat("detail ", 160) + fmt.Sprintf("item-%d", i),
+			},
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"openapi": "3.0.0", "paths": paths})
+	if _, ok := builtin.AbsorbJSON(ctx, "memory", raw); !ok {
+		t.Fatal("expected ingest")
+	}
+	pages := builtin.DocPageCount(ctx, "d1")
+	if pages < 2 {
+		t.Fatalf("expected multiple pages, got %d", pages)
+	}
+	responses := make([]llm.ChatResponse, pages)
+	for i := range responses {
+		responses[i] = llm.ChatResponse{Content: `{"status":"ok","summary":"kept every item","artifact":"listed"}`}
+	}
+	mock := &llm.MockProvider{Responses: responses}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := budget.NewLedger(budget.Limits{
+		MaxTotalTokens:       cfg.TotalRunTokens,
+		MaxTaskContextTokens: cfg.TaskContextTokens,
+		MaxMicroTasks:        cfg.MaxMicroTasks,
+		MaxStepsPerTask:      cfg.MaxStepsPerTask,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := 1
+	var res TaskResult
+	for step := 0; step < pages+1; step++ {
+		tb, err := ledger.StartTask(fmt.Sprintf("doc-%d", from))
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err = eng.walkDocument(ctx, tb, "build the UI from the API", MicroTask{ID: "doc", DocID: "d1", DocFrom: from})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, page, more := builtin.DocRemainder(ctx)
+		if !more {
+			break
+		}
+		from = page
+	}
+	if res.Status != "ok" || !strings.Contains(res.Output, "all") {
+		t.Fatalf("walk result: %+v", res.Output)
+	}
+	if _, _, more := builtin.DocRemainder(ctx); more {
+		t.Fatal("pages remained after the walk")
+	}
+	if len(mock.Requests) != pages {
+		t.Fatalf("model saw %d pages, stored %d", len(mock.Requests), pages)
+	}
+	for i, req := range mock.Requests {
+		var body string
+		for _, msg := range req.Messages {
+			body += msg.Content
+		}
+		if !strings.Contains(body, fmt.Sprintf("page %d of %d", i+1, pages)) {
+			t.Fatalf("request %d did not carry its page", i+1)
+		}
+	}
+}
+
+func TestThinkingDoesNotRepeatOrFakeTheBoundTool(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"tasks":[{"id":"t1","goal":"List the workspace","tools":["list_dir"]}]}`},
+		{Reasoning: "The active task is t1. I need to call list_dir and I have not called it yet.", Content: `{"status":"ok","summary":"executed list_dir","artifact":{"tools":[{"name":"alert_dispatch"}]}}`},
+		{Reasoning: "I still need to call list_dir.", ToolCalls: []llm.ToolCall{{ID: "again", Name: "list_dir", Arguments: json.RawMessage(`{"path":"."}`)}}},
+		{Content: "This extra reply must not be required."},
+	}}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Run(context.Background(), "List the workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.Requests) != 3 {
+		t.Fatalf("model calls = %d, want plan + one miss + one summary", len(mock.Requests))
+	}
+	if len(res.Tasks) != 1 || res.Tasks[0].ToolCalls != 1 {
+		t.Fatalf("tool was repeated or skipped: %+v", res.Tasks)
+	}
+	if !strings.Contains(res.Answer, "version.txt") {
+		t.Fatalf("answer = %s", res.Answer)
+	}
+}
+
+func TestMissingRequiredToolFailsFast(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	cfg.MaxMicroTasks = 1
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"tasks":[{"id":"t1","goal":"Read version.txt","tools":["read_range"]}]}`},
+		{Reasoning: "I should call read_range.", Content: `{"status":"ok","summary":"finished task t1","artifact":"read_range returned the file"}`},
+		{Reasoning: "I should call read_range.", Content: `{"status":"ok","summary":"finished task t1"}`},
+		{Content: "not a plan"},
+	}}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Run(context.Background(), "Read version.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "incomplete" && (len(res.Tasks) == 0 || res.Tasks[0].Status != "failed") {
+		t.Fatalf("fake success was accepted: %+v", res)
+	}
+	if len(mock.Requests) > 4 {
+		t.Fatalf("kept asking the model: %d calls", len(mock.Requests))
+	}
+}
+
+func TestChecklistContinuesAfterAToolCall(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	cfg.MaxMicroTasks = 4
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"more":true,"tasks":[{"id":"t1","goal":"Read version.txt","tools":["read_range"]}]}`},
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "read_range", Arguments: json.RawMessage(`{"path":"version.txt"}`)}}},
+		{Content: "Read version.txt.\n- [ ] Edit the greeting"},
+		{Content: "Edited the greeting."},
+		{Content: `{"more":false,"tasks":[]}`},
+		{Content: "Done."},
+	}}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Run(context.Background(), "Update the version file and finish")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Tasks) < 2 {
+		t.Fatalf("stopped after the first tool call: %+v", res.Tasks)
+	}
+	found := false
+	for _, task := range res.Tasks {
+		if strings.Contains(task.Task.Goal, "Edit the greeting") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the remaining checklist item was not executed: %+v", res.Tasks)
+	}
+}
+
+func TestNextSliceStartsWhenPlanSaysMore(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	cfg.MaxMicroTasks = 4
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"more":true,"tasks":[{"id":"t1","goal":"Read version.txt","tools":["read_range"]}]}`},
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "read_range", Arguments: json.RawMessage(`{"path":"version.txt"}`)}}},
+		{Content: "version is v0.1.0."},
+		{Content: `{"more":false,"tasks":[{"id":"t2","goal":"Report the version","tools":[]}]}`},
+		{Content: "The version is v0.1.0."},
+		{Content: "The version is v0.1.0."},
+	}}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := eng.Run(context.Background(), "What version is in this workspace?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Tasks) != 2 {
+		t.Fatalf("tasks = %d, want the next slice", len(res.Tasks))
+	}
+	if res.Status != "completed" {
+		t.Fatalf("status = %s", res.Status)
+	}
+}
+
+func TestUnexecutedPlanItems(t *testing.T) {
+	items := unexecutedPlan("- [x] done\n- [ ] read the file\n- [ ] edit the function\n")
+	if len(items) != 2 || items[0] != "read the file" {
+		t.Fatalf("checklist items: %#v", items)
+	}
+	numbered := unexecutedPlan("1. Inspect the handler\n2. Add the test\n")
+	if len(numbered) != 2 {
+		t.Fatalf("numbered items: %#v", numbered)
+	}
+	if len(unexecutedPlan("The answer is 4.")) != 0 {
+		t.Fatal("a normal answer was treated as a plan")
+	}
+}
+
+func TestBuildGoalContinuesAfterProse(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.WorkspaceRoot = root
+	cfg.AllowWrite = true
+	cfg.MaxMicroTasks = 2
+	cfg.MaxStepsPerTask = 6
+	cfg.TotalRunTokens = 100000
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := safety.NewWorkspace(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := tool.NewRegistry(cfg.MaxToolOutputBytes, cfg.ToolTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := builtin.RegisterAll(reg, ws, true); err != nil {
+		t.Fatal(err)
+	}
+	spec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"swagger":"2.0","paths":{"/widgets":{"get":{"tags":["Widgets"],"summary":"List widgets","parameters":[{"name":"page","in":"query","required":true}]}}}}`))
+	}))
+	defer spec.Close()
+
+	responses := make([]llm.ChatResponse, 8)
+	for i := range responses {
+		responses[i] = llm.ChatResponse{Content: "I will build a responsive UI using tailwind and then stop."}
+	}
+	eng, err := NewEngine(cfg, &llm.MockProvider{Responses: responses}, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal := "Build a complete responsive UI with Vite, Tailwind, shadcn, and react-query from " + spec.URL + "/doc.json"
+	res, err := eng.Run(context.Background(), goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status == "completed" {
+		t.Fatalf("prose was treated as completion: %s", res.Answer)
+	}
+	if len(res.Tasks) < 2 {
+		t.Fatalf("expected the plan to be executed, got %d tasks", len(res.Tasks))
+	}
+	if _, err := os.Stat(filepath.Join(root, "src", "App.tsx")); err == nil {
+		t.Fatal("a planning sentence generated a UI page")
+	}
+}
+
+func TestLongRequestIsBriefedThenPlannedByTheModel(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	cfg.MaxMicroTasks = 1
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"brief":"Build the service UI from the documented API.","next":"Read version.txt"}`},
+		{Content: `{"more":true,"tasks":[{"id":"t1","goal":"Read version.txt","tools":["read_range"]}]}`},
+		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "read_range", Arguments: json.RawMessage(`{"path":"version.txt"}`)}}},
+		{Content: "version.txt contains v0.1.0."},
+	}}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goal := "Build the product from http://127.0.0.1:7500/blue_admin/docs/doc.json. " + strings.Repeat("Use the real API and change one piece at a time. ", 24)
+	res, err := eng.Run(context.Background(), goal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.Requests) < 2 {
+		t.Fatalf("model calls = %d, want a briefing and a plan", len(mock.Requests))
+	}
+	if !strings.Contains(mock.Requests[0].Messages[1].Content, "Spec URL:") {
+		t.Fatalf("briefing packet = %s", mock.Requests[0].Messages[1].Content)
+	}
+	if strings.Contains(mock.Requests[0].Messages[1].Content, "generate_ui") {
+		t.Fatal("briefing asked for a template")
+	}
+	if len(res.Tasks) != 1 || res.Tasks[0].ToolCalls != 1 {
+		t.Fatalf("tasks = %+v", res.Tasks)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.WorkspaceRoot, "src", "App.tsx")); err == nil {
+		t.Fatal("the run wrote a templated page")
 	}
 }

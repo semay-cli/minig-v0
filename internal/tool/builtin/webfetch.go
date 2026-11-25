@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -28,7 +27,7 @@ type webFetchTool struct{}
 func (t *webFetchTool) Name() string   { return "web_fetch" }
 func (t *webFetchTool) ReadOnly() bool { return true }
 func (t *webFetchTool) Description() string {
-	return "Fetch an external web page, runbook, or OpenAPI/API doc over HTTP and strip HTML into clean Markdown/text for context grounding."
+	return "Fetch a web page or API document over HTTP. Large JSON and OpenAPI documents are stored in complete pages and read back with json_doc instead of being truncated."
 }
 
 func (t *webFetchTool) Parameters() json.RawMessage {
@@ -110,14 +109,12 @@ func (t *webFetchTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 		rawContent = rawContent[:readLimit]
 	}
 
-	if index, ok := summarizeAPISpec(rawContent); ok {
-		RememberScratch(ctx, "api_index", index)
-		note := "Full index is stored in session_scratchpad key \"api_index\". Read it with session_scratchpad operation=get when a later step needs a path that is not in this preview.\n"
-		preview := index
-		if len(preview) > 6000 {
-			preview = preview[:6000] + "\n...[index preview truncated]"
+	if !clipped {
+		if text, ok := AbsorbJSON(ctx, rawURL, rawContent); ok {
+			return text, nil
 		}
-		return note + preview, nil
+	} else if looksLikeJSON(contentType, rawContent) {
+		return "", fmt.Errorf("response from %q is larger than %d bytes, so the complete document was not stored", rawURL, readLimit)
 	}
 
 	truncated := clipped || len(rawContent) > maxBytes
@@ -143,145 +140,12 @@ func (t *webFetchTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 
 const specReadLimit = 2 << 20
 
-func summarizeAPISpec(raw []byte) (string, bool) {
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", false
+func looksLikeJSON(contentType string, raw []byte) bool {
+	if strings.Contains(contentType, "json") {
+		return true
 	}
-	if _, ok := doc["swagger"]; !ok {
-		if _, ok := doc["openapi"]; !ok {
-			return "", false
-		}
-	}
-	paths, _ := doc["paths"].(map[string]any)
-	if len(paths) == 0 {
-		return "", false
-	}
-
-	type opLine struct {
-		tag, method, path, summary, params string
-	}
-	var lines []opLine
-	for path, item := range paths {
-		methods, _ := item.(map[string]any)
-		for _, method := range []string{"get", "post", "put", "patch", "delete"} {
-			op, _ := methods[method].(map[string]any)
-			if op == nil {
-				continue
-			}
-			tag := "Other"
-			if tags, _ := op["tags"].([]any); len(tags) > 0 {
-				if name, _ := tags[0].(string); name != "" {
-					tag = name
-				}
-			}
-			summary, _ := op["summary"].(string)
-			if summary == "" {
-				summary, _ = op["operationId"].(string)
-			}
-			lines = append(lines, opLine{
-				tag:     tag,
-				method:  strings.ToUpper(method),
-				path:    path,
-				summary: textutil.CompactWhitespace(summary),
-				params:  specParams(op["parameters"]),
-			})
-		}
-	}
-	if len(lines) == 0 {
-		return "", false
-	}
-	sort.Slice(lines, func(i, j int) bool {
-		if lines[i].tag != lines[j].tag {
-			return lines[i].tag < lines[j].tag
-		}
-		if lines[i].path != lines[j].path {
-			return lines[i].path < lines[j].path
-		}
-		return lines[i].method < lines[j].method
-	})
-
-	var buf strings.Builder
-	fmt.Fprintf(&buf, "API index: %d operations, %d models.\n", len(lines), len(specModelNames(doc)))
-	current := ""
-	for _, line := range lines {
-		if line.tag != current {
-			if current != "" {
-				buf.WriteString("\n")
-			}
-			current = line.tag
-			fmt.Fprintf(&buf, "%s: ", current)
-		} else {
-			buf.WriteString("; ")
-		}
-		fmt.Fprintf(&buf, "%s %s", line.method, line.path)
-		if line.summary != "" {
-			fmt.Fprintf(&buf, " %s", line.summary)
-		}
-		if line.params != "" {
-			fmt.Fprintf(&buf, " [%s]", line.params)
-		}
-	}
-	if names := specModelNames(doc); len(names) > 0 {
-		buf.WriteString("\nmodels: ")
-		limit := len(names)
-		if limit > 40 {
-			limit = 40
-		}
-		buf.WriteString(strings.Join(names[:limit], ", "))
-		if len(names) > limit {
-			fmt.Fprintf(&buf, " (+%d more)", len(names)-limit)
-		}
-	}
-	return buf.String(), true
-}
-
-func specParams(raw any) string {
-	params, _ := raw.([]any)
-	if len(params) == 0 {
-		return ""
-	}
-	var parts []string
-	for _, item := range params {
-		p, _ := item.(map[string]any)
-		if p == nil {
-			continue
-		}
-		where, _ := p["in"].(string)
-		if where != "query" && where != "path" {
-			continue
-		}
-		name, _ := p["name"].(string)
-		if name == "" {
-			continue
-		}
-		if req, _ := p["required"].(bool); req {
-			name += "*"
-		}
-		parts = append(parts, name)
-		if len(parts) == 6 {
-			break
-		}
-	}
-	return strings.Join(parts, ",")
-}
-
-func specModelNames(doc map[string]any) []string {
-	var names []string
-	if defs, _ := doc["definitions"].(map[string]any); len(defs) > 0 {
-		for name := range defs {
-			names = append(names, name)
-		}
-	}
-	if comps, _ := doc["components"].(map[string]any); len(comps) > 0 {
-		if schemas, _ := comps["schemas"].(map[string]any); len(schemas) > 0 {
-			for name := range schemas {
-				names = append(names, name)
-			}
-		}
-	}
-	sort.Strings(names)
-	return names
+	trimmed := strings.TrimSpace(string(raw[:min(len(raw), 1)]))
+	return trimmed == "{" || trimmed == "["
 }
 
 func cleanHTML(raw string) string {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
@@ -12,43 +13,164 @@ import (
 	"github.com/semay-cli/minig-v0/internal/textutil"
 )
 
-const maxPlanOutputTokens = 768
+const (
+	maxPlanOutputTokens = 384
+	maxSliceTasks       = 3
+)
 
 var jsonObjectFormat = json.RawMessage(`{"type":"json_object"}`)
 
 type planEnvelope struct {
+	More  bool        `json:"more"`
 	Tasks []MicroTask `json:"tasks"`
 }
 
-// decompose asks the LLM to split userGoal into atomic, dependency-ordered micro-tasks.
+// workingGoal asks the local model to reduce a long request to the next action.
+// Short requests are returned unchanged so a simple question stays one plan call.
+func (e *Engine) workingGoal(ctx context.Context, ledger *budget.Ledger, goal string) (string, error) {
+	packet := compactRequest(e.cfg.WorkspaceRoot, goal)
+	messages := []llm.Message{
+		{Role: llm.RoleSystem, Content: "Turn a long user request into the next step for a small local model.\n" +
+			"Return JSON only: {\"brief\":\"two sentences\",\"next\":\"Read package.json\"}\n" +
+			"next is one short imperative: one read, one edit, or one command.\n" +
+			"If spec/doc.json=no and a Spec URL is present, next is Fetch that URL.\n" +
+			"If spec/doc.json=yes, next is Read spec/doc.json.\n" +
+			"Do not say I will.\n" +
+			"Do not invent API endpoints. Do not use generate_ui or a project template."},
+		{Role: llm.RoleUser, Content: packet},
+	}
+	promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, nil)
+	if err != nil {
+		return "", fmt.Errorf("count briefing tokens: %w", err)
+	}
+	if err := ledger.CheckPrompt(promptTokens); err != nil {
+		return "", fmt.Errorf("briefing prompt exceeds budget: %w", err)
+	}
+	maxOut := e.clampCompletionTokens(promptTokens, 192)
+	if maxOut < 64 {
+		return "", fmt.Errorf("%w: insufficient context room for briefing", budget.ErrTaskContextExceeded)
+	}
+	resp, err := e.provider.Chat(ctx, llm.ChatRequest{
+		Model:          e.cfg.Model,
+		Messages:       messages,
+		MaxTokens:      maxOut,
+		Temperature:    0,
+		ResponseFormat: jsonObjectFormat,
+	})
+	if err != nil {
+		return "", fmt.Errorf("briefing inference failed: %w", err)
+	}
+	if err := ledger.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
+		return "", err
+	}
+	brief, next, ok := parseBrief(modelJSON(resp))
+	if !ok {
+		return packet, nil
+	}
+	return "Next action: " + textutil.CompactWhitespace(next) + "\nBrief: " + textutil.CompactWhitespace(brief) + "\n" + workspaceFacts(e.cfg.WorkspaceRoot), nil
+}
+
+func parseBrief(raw string) (brief, next string, ok bool) {
+	blob, found := extractJSONObject(raw)
+	if !found {
+		return "", "", false
+	}
+	var doc struct {
+		Brief string `json:"brief"`
+		Next  string `json:"next"`
+	}
+	if err := json.Unmarshal([]byte(blob), &doc); err != nil {
+		return "", "", false
+	}
+	brief = textutil.CompactWhitespace(doc.Brief)
+	next = textutil.CompactWhitespace(doc.Next)
+	next = strings.TrimPrefix(next, "I will now ")
+	next = strings.TrimPrefix(next, "I will ")
+	next = strings.TrimPrefix(next, "I'll ")
+	next = textutil.CompactWhitespace(next)
+	if brief == "" || next == "" {
+		return "", "", false
+	}
+	return brief, next, true
+}
+
+func compactRequest(root, goal string) string {
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "Spec URL: %s\n", firstURL(goal))
+	buf.WriteString(workspaceFacts(root))
+	buf.WriteString("Opening:\n")
+	buf.WriteString(clip(goal, 500))
+	buf.WriteString("\nClosing:\n")
+	closing := goal
+	if len(closing) > 350 {
+		closing = closing[len(closing)-350:]
+	}
+	buf.WriteString(closing)
+	buf.WriteString("\nWork one action at a time. Fetch the spec when it is missing. When the project exists, read it and change one piece.")
+	return buf.String()
+}
+
+func workspaceFacts(root string) string {
+	if strings.TrimSpace(root) == "" {
+		return "Workspace: unset\n"
+	}
+	mark := func(rel string) string {
+		if fileExists(root, rel) {
+			return "yes"
+		}
+		return "no"
+	}
+	return fmt.Sprintf("Workspace: spec/doc.json=%s package.json=%s src/App.tsx=%s .minig/state.json=%s\n",
+		mark("spec/doc.json"), mark("package.json"), mark("src/App.tsx"), mark(filepath.Join(".minig", "state.json")))
+}
+
+// decompose asks the LLM for the next few atomic tasks, not the whole project.
 // No tool schemas are sent during planning to keep the prompt small and deterministic.
 func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal string) ([]MicroTask, error) {
-	availableTools := e.tools.Names()
+	tasks, _, err := e.planTasks(ctx, ledger, userGoal, maxSliceTasks, true)
+	return tasks, err
+}
+
+func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback bool) ([]MicroTask, bool, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > maxSliceTasks {
+		limit = maxSliceTasks
+	}
+	availableTools := planningToolNames(e.tools.Names())
 	sysPrompt := fmt.Sprintf(
-		"Split the goal into single-action tasks. Each task uses one tool and does not execute the work.\n"+
-			"Return JSON only. At most %d tasks.\n"+
-			"{\"tasks\":[{\"id\":\"t1\",\"goal\":\"Read main.go\",\"done_when\":\"the relevant lines are known\",\"depends_on\":[],\"tools\":[\"read_range\"]}]}\n"+
-			"Pick tool names only from this index:\n%s",
-		e.cfg.MaxMicroTasks,
-		e.toolIndex(),
+		"Plan only the next %d actions. Each action is one tool call. Do not do the work.\n"+
+			"Return JSON only: {\"more\":false,\"tasks\":[{\"id\":\"t1\",\"goal\":\"Read main.go\",\"done_when\":\"the lines are known\",\"depends_on\":[],\"tools\":[\"read_range\"]}]}\n"+
+			"Set more to true only when another action remains. If nothing remains, return {\"more\":false,\"tasks\":[]}.\n"+
+			"Do not plan list_available_tools, get_tool_schema, think, plan, or generate_ui.\n"+
+			"Fetch a URL with web_fetch. Read a file with read_range.\n"+
+			"A long product request is still one read, one edit, or one command. Do not scaffold a project from a template.\n"+
+			"Tool names: %s",
+		limit,
+		e.plannerToolList(availableTools),
 	)
+	user := e.runtimeHeader(ledger) + "\nGoal: " + clip(userGoal, 500)
+	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
+		user += "\nNext unfinished item: " + action
+	}
 
 	messages := []llm.Message{
 		{Role: llm.RoleSystem, Content: sysPrompt},
-		{Role: llm.RoleUser, Content: "Goal: " + userGoal},
+		{Role: llm.RoleUser, Content: user},
 	}
 
 	promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, nil)
 	if err != nil {
-		return nil, fmt.Errorf("count planning tokens: %w", err)
+		return nil, false, fmt.Errorf("count planning tokens: %w", err)
 	}
 	if err := ledger.CheckPrompt(promptTokens); err != nil {
-		return nil, fmt.Errorf("planning prompt exceeds budget: %w", err)
+		return nil, false, fmt.Errorf("planning prompt exceeds budget: %w", err)
 	}
 
 	maxOut := e.clampCompletionTokens(promptTokens, maxPlanOutputTokens)
 	if maxOut < 64 {
-		return nil, fmt.Errorf("%w: insufficient context room for planning", budget.ErrTaskContextExceeded)
+		return nil, false, fmt.Errorf("%w: insufficient context room for planning", budget.ErrTaskContextExceeded)
 	}
 
 	resp, err := e.provider.Chat(ctx, llm.ChatRequest{
@@ -59,34 +181,175 @@ func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal 
 		ResponseFormat: jsonObjectFormat,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("planning inference failed: %w", err)
+		return nil, false, fmt.Errorf("planning inference failed: %w", err)
 	}
 	if err := ledger.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	tasks, ok := parsePlanJSON(resp.Content, availableTools)
+	rawPlan := modelJSON(resp)
+	tasks, ok := parsePlanJSON(rawPlan, availableTools)
+	more := planSaysMore(rawPlan)
+	if ok {
+		tasks = dropCatalogTasks(tasks, userGoal)
+		if len(tasks) == 0 {
+			ok = false
+		}
+	}
 	if !ok {
-		// A tiny model that cannot return a plan still gets one answer-only step.
-		// No tool schemas are loaded until a later step names a single tool.
-		return []MicroTask{{
-			ID:       "t1",
-			Goal:     userGoal,
-			DoneWhen: "the user goal is answered",
-			Tools:    []string{},
-		}}, nil
+		if !fallback {
+			return nil, false, nil
+		}
+		return e.fallbackSlice(userGoal), false, nil
 	}
 
 	tasks = splitAtomic(tasks)
-	if len(tasks) > e.cfg.MaxMicroTasks {
-		return nil, fmt.Errorf("planner produced %d micro-tasks, exceeding limit %d", len(tasks), e.cfg.MaxMicroTasks)
+	if len(tasks) > limit {
+		tasks = tasks[:limit]
+		more = true
 	}
 
 	ordered, err := orderDAG(tasks)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return ordered, nil
+	return ordered, more, nil
+}
+
+// runtimeHeader is the live budget line every planner call sees.
+func (e *Engine) runtimeHeader(ledger *budget.Ledger) string {
+	st := ledger.Stats()
+	tasks := e.cfg.MaxMicroTasks - st.TasksStarted
+	if tasks < 0 {
+		tasks = 0
+	}
+	return fmt.Sprintf("[RUNTIME: tasks_remaining=%d/%d | tokens_remaining=%d/%d | write=%t]",
+		tasks, e.cfg.MaxMicroTasks, st.RemainingTokens, e.cfg.TotalRunTokens, e.cfg.AllowWrite)
+}
+
+// plannerToolList shows names only. External MCP tools also get a description
+// of at most 12 words, since their names alone rarely say what they do.
+func (e *Engine) plannerToolList(names []string) string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if strings.HasPrefix(name, "mcp__") {
+			if t, ok := e.tools.Lookup(name); ok {
+				if words := strings.Fields(t.Description()); len(words) > 0 {
+					if len(words) > 12 {
+						words = words[:12]
+					}
+					name += " (" + strings.Join(words, " ") + ")"
+				}
+			}
+		}
+		out = append(out, name)
+	}
+	return strings.Join(out, ", ")
+}
+
+func planningToolNames(names []string) []string {
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if isMetaTool(name) || name == "generate_ui" {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
+}
+
+func isMetaTool(name string) bool {
+	switch name {
+	case "list_available_tools", "get_tool_schema", "think", "plan":
+		return true
+	default:
+		return false
+	}
+}
+
+func dropCatalogTasks(tasks []MicroTask, goal string) []MicroTask {
+	if wantsToolCatalog(goal) {
+		return tasks
+	}
+	out := make([]MicroTask, 0, len(tasks))
+	for _, task := range tasks {
+		if isCatalogGoal(task.Goal) {
+			continue
+		}
+		kept := task.Tools[:0]
+		for _, name := range task.Tools {
+			if !isMetaTool(name) {
+				kept = append(kept, name)
+			}
+		}
+		task.Tools = append([]string(nil), kept...)
+		out = append(out, task)
+	}
+	return out
+}
+
+func isCatalogGoal(goal string) bool {
+	g := strings.ToLower(goal)
+	return strings.Contains(g, "available tool") ||
+		strings.Contains(g, "list tool") ||
+		strings.Contains(g, "tool schema") ||
+		strings.Contains(g, "list_available_tools") ||
+		strings.Contains(g, "get_tool_schema")
+}
+
+func wantsToolCatalog(goal string) bool {
+	g := strings.ToLower(goal)
+	return strings.Contains(g, "what tools") || strings.Contains(g, "which tools") || strings.Contains(g, "list the tools")
+}
+
+func (e *Engine) fallbackSlice(userGoal string) []MicroTask {
+	goal := userGoal
+	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
+		goal = action
+	} else if next := nextActionLine(userGoal); next != "" {
+		goal = next
+	} else if len(userGoal) > 280 {
+		goal = "Do only the first concrete action, then stop. Goal: " + clip(userGoal, 220)
+	}
+	task := MicroTask{
+		ID:       "t1",
+		Goal:     goal,
+		DoneWhen: "that one action is done",
+		Tools:    []string{},
+	}
+	return []MicroTask{task}
+}
+
+func nextActionLine(goal string) string {
+	for _, line := range strings.Split(goal, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "Next action:") {
+			return textutil.CompactWhitespace(strings.TrimPrefix(line, "Next action:"))
+		}
+	}
+	return ""
+}
+
+func modelJSON(resp llm.ChatResponse) string {
+	if _, ok := extractJSONObject(resp.Content); ok {
+		return resp.Content
+	}
+	if _, ok := extractJSONObject(resp.Reasoning); ok {
+		return resp.Reasoning
+	}
+	return resp.Content
+}
+
+func planSaysMore(raw string) bool {
+	blob, ok := extractJSONObject(raw)
+	if !ok {
+		return false
+	}
+	var env planEnvelope
+	if err := json.Unmarshal([]byte(blob), &env); err != nil {
+		return false
+	}
+	return env.More
 }
 
 func parsePlanJSON(raw string, availableTools []string) ([]MicroTask, bool) {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/semay-cli/minig-v0/internal/acp"
 	"github.com/semay-cli/minig-v0/internal/agent"
+	"github.com/semay-cli/minig-v0/internal/command"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm/llamacpp"
 	"github.com/semay-cli/minig-v0/internal/mcpserver"
@@ -136,6 +137,10 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		}
 		defer closeMCP()
 		return mcpserver.Serve(ctx, reg, stdin, stdout)
+	case "":
+		if goal := strings.TrimSpace(strings.Join(fs.Args(), " ")); command.IsSlash(goal) {
+			return runSlash(ctx, cfg, mcpSpecs, goal, stdout)
+		}
 	case "acp":
 		client, err := llamacpp.NewClientWithAuth(cfg.LlamaURL, cfg.LlamaAPIKey, cfg.LLMTimeout, cfg.AllowRemoteLLM)
 		if err != nil {
@@ -218,6 +223,35 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		return err
 	}
 	return renderer.RenderResult(res)
+}
+
+func runSlash(ctx context.Context, cfg config.Config, mcpSpecs []string, goal string, stdout io.Writer) error {
+	reg, cleanup, err := buildToolRegistry(cfg, false)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	closeMCP, err := attachExternalMCP(ctx, cfg, reg, mcpSpecs)
+	if err != nil {
+		return err
+	}
+	defer closeMCP()
+	fmt.Fprintln(stdout, command.Execute(goal, commandEnv(cfg, reg)))
+	return nil
+}
+
+func commandEnv(cfg config.Config, reg *tool.Registry) command.Env {
+	tools := reg.MCPDescriptors()
+	listed := make([]command.Tool, 0, len(tools))
+	for _, item := range tools {
+		listed = append(listed, command.Tool{Name: item.Name, Description: item.Description, Schema: item.InputSchema})
+	}
+	return command.Env{
+		Workspace: cfg.WorkspaceRoot,
+		Model:     cfg.Model,
+		LlamaURL:  cfg.LlamaURL,
+		Tools:     listed,
+	}
 }
 
 func splitCommand(args []string) (string, []string) {

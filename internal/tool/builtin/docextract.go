@@ -18,7 +18,7 @@ type docExtractTool struct{}
 func (t *docExtractTool) Name() string   { return "doc_extract" }
 func (t *docExtractTool) ReadOnly() bool { return true }
 func (t *docExtractTool) Description() string {
-	return "Fetch a runbook, OpenAPI spec, or service document over HTTP, or clean a supplied HTML/text blob, and return compact Markdown-style text."
+	return "Fetch a runbook or API document over HTTP, or clean a supplied HTML/text blob. Large JSON is ingested into complete pages and read back with json_doc."
 }
 
 func (t *docExtractTool) Parameters() json.RawMessage {
@@ -56,19 +56,16 @@ func (t *docExtractTool) Execute(ctx context.Context, rawArgs json.RawMessage) (
 		if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
 			return "", errors.New("url must begin with http:// or https://")
 		}
-		maxBytes := args.MaxBytes
-		if maxBytes <= 0 {
-			maxBytes = 32 * 1024
-		}
-		if maxBytes > 128*1024 {
-			maxBytes = 128 * 1024
-		}
-		body, err := fetchDoc(ctx, rawURL, maxBytes)
+		body, err := fetchDoc(ctx, rawURL, specReadLimit)
 		if err != nil {
 			return "", err
 		}
 		rawContent = body
 		source = rawURL
+	}
+
+	if text, ok := AbsorbJSON(ctx, source, []byte(rawContent)); ok {
+		return text, nil
 	}
 
 	cleaned := cleanHTML(rawContent)
@@ -102,6 +99,9 @@ func fetchDoc(ctx context.Context, rawURL string, maxBytes int) (string, error) 
 		return "", fmt.Errorf("read %q: %w", rawURL, err)
 	}
 	if len(raw) > maxBytes {
+		if looksLikeJSON(resp.Header.Get("Content-Type"), raw) {
+			return "", fmt.Errorf("document %q is larger than %d bytes, so the complete document was not stored", rawURL, maxBytes)
+		}
 		raw = raw[:maxBytes]
 	}
 	return string(raw), nil

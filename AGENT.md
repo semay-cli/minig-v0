@@ -140,7 +140,7 @@ When a user submits a goal (e.g., *"Refactor the auth middleware to check Postgr
       "id": "t2",
       "goal": "Inspect PostgreSQL schema for revoked_tokens table definition",
       "depends_on": ["t1"],
-      "tools": ["mcp_postgres_describe_table", "mcp_postgres_query"]
+      "tools": ["mcp__postgres__describe_table", "mcp__postgres__query"]
     },
     {
       "id": "t3",
@@ -152,7 +152,7 @@ When a user submits a goal (e.g., *"Refactor the auth middleware to check Postgr
       "id": "t4",
       "goal": "Verify git diff to ensure changes are accurate and clean",
       "depends_on": ["t3"],
-      "tools": ["mcp_git_diff", "mcp_git_status"]
+      "tools": ["mcp__git__diff", "mcp__git__status"]
     }
   ]
 }
@@ -233,20 +233,20 @@ Built-in tools run in-process with zero external runtime requirements. All file 
 
 ### 5.2 Advanced Git Capabilities via MCP
 
-Git operations are delegated to standard MCP servers (such as `mcp-server-git`) over stdio JSON-RPC 2.0. Tools are dynamically registered under the `mcp_<server>_<tool>` namespace.
+Git operations are delegated to standard MCP servers (such as `mcp-server-git`) over stdio JSON-RPC 2.0. Tools are dynamically registered under the `mcp__<server>__<tool>` namespace.
 
 | MCP Tool | Arguments | Purpose & Best Practice |
 |---|---|---|
-| `mcp_git_status` | `repository` | Inspect dirty files, untracked files, and staged changes |
-| `mcp_git_diff` | `repository`, `staged`, `file_path` | View line-by-line unified diffs before and after edits |
-| `mcp_git_log` | `repository`, `max_count` | View recent commit messages, authors, and hashes |
-| `mcp_git_add` | `repository`, `files` | Stage specific files or patterns |
-| `mcp_git_commit` | `repository`, `message` | Create atomic git commits with formatted commit messages |
-| `mcp_git_branch` | `repository`, `list`, `name` | List or create local feature branches |
-| `mcp_git_checkout` | `repository`, `branch` | Switch branches or restore files |
-| `mcp_git_reset` | `repository`, `mode`, `target` | Unstage changes or reset HEAD safely |
-| `mcp_git_stash` | `repository`, `action` | Stash temporary work during complex multi-task refactorings |
-| `mcp_git_show` | `repository`, `revision` | Inspect specific commits, tags, or tree objects |
+| `mcp__git__status` | `repository` | Inspect dirty files, untracked files, and staged changes |
+| `mcp__git__diff` | `repository`, `staged`, `file_path` | View line-by-line unified diffs before and after edits |
+| `mcp__git__log` | `repository`, `max_count` | View recent commit messages, authors, and hashes |
+| `mcp__git__add` | `repository`, `files` | Stage specific files or patterns |
+| `mcp__git__commit` | `repository`, `message` | Create atomic git commits with formatted commit messages |
+| `mcp__git__branch` | `repository`, `list`, `name` | List or create local feature branches |
+| `mcp__git__checkout` | `repository`, `branch` | Switch branches or restore files |
+| `mcp__git__reset` | `repository`, `mode`, `target` | Unstage changes or reset HEAD safely |
+| `mcp__git__stash` | `repository`, `action` | Stash temporary work during complex multi-task refactorings |
+| `mcp__git__show` | `repository`, `revision` | Inspect specific commits, tags, or tree objects |
 
 ### 5.3 Advanced PostgreSQL / SQL Capabilities via MCP
 

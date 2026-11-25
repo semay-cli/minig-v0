@@ -142,7 +142,11 @@ func (r *Registry) Execute(ctx context.Context, allowed []string, name string, r
 		return "", fmt.Errorf("invalid JSON arguments for tool %q", trimmedName)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	timeout := r.timeout
+	if trimmedName == "workspace_terminal" && timeout < 5*time.Minute {
+		timeout = 5 * time.Minute
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	out, err := t.Execute(callCtx, args)
@@ -159,6 +163,14 @@ type MCPDescriptor struct {
 	InputSchema json.RawMessage `json:"inputSchema"`
 	Parameters  json.RawMessage `json:"parameters"`
 	Annotations map[string]any  `json:"annotations,omitempty"`
+}
+
+// Lookup returns a registered tool by name.
+func (r *Registry) Lookup(name string) (Tool, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	t, ok := r.tools[strings.TrimSpace(name)]
+	return t, ok
 }
 
 // Subset returns a registry containing only the named tools that exist.

@@ -63,7 +63,7 @@ func TestStdioSubprocessMCPServerEndToEnd(t *testing.T) {
 	}
 
 	// Verify namespaced tool appears in registry and executes via JSON-RPC
-	out, err := reg.Execute(ctx, []string{"mcp_demo_echo"}, "mcp_demo_echo", json.RawMessage(`{"text":"hello mcp"}`))
+	out, err := reg.Execute(ctx, []string{"mcp__demo__echo"}, "mcp__demo__echo", json.RawMessage(`{"text":"hello mcp"}`))
 	if err != nil {
 		t.Fatalf("Execute MCP tool failed: %v", err)
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
+	"github.com/semay-cli/minig-v0/internal/checkpoint"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/jsonschema"
 	"github.com/semay-cli/minig-v0/internal/llm"
@@ -58,11 +59,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	}
 
 	ctx = builtin.WithBoard(ctx, builtin.NewBoard())
-	if sessionID, _ := ctx.Value(builtin.ScratchpadSessionKey).(string); strings.TrimSpace(sessionID) == "" {
+	sessionID, _ := ctx.Value(builtin.ScratchpadSessionKey).(string)
+	ownSession := strings.TrimSpace(sessionID) == ""
+	if ownSession {
 		sessionID = fmt.Sprintf("run-%d", time.Now().UnixNano())
 		ctx = builtin.WithScratchpadSession(ctx, sessionID)
 		defer builtin.CleanupScratchpad(sessionID)
 	}
+	defer builtin.CleanupDocs(sessionID)
+	defer builtin.CleanupVerify(sessionID)
+	defer builtin.StopBackground(sessionID)
 
 	ledger, err := budget.NewLedger(budget.Limits{
 		MaxTotalTokens:       e.cfg.TotalRunTokens,
@@ -74,9 +80,28 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		return RunResult{}, err
 	}
 
-	tasks, err := e.decompose(ctx, ledger, goal)
+	active := goal
+	adapt := len(goal) > 800
+	if adapt {
+		active, err = e.workingGoal(ctx, ledger, goal)
+		if err != nil {
+			return RunResult{}, err
+		}
+	}
+	active += e.resumeNote(goal)
+	limit := maxSliceTasks
+	if adapt {
+		limit = 1
+	}
+	tasks, more, err := e.planTasks(ctx, ledger, active, limit, true)
 	if err != nil {
 		return RunResult{}, err
+	}
+	if len(tasks) == 0 {
+		return RunResult{}, errors.New("planner returned no tasks")
+	}
+	if adapt {
+		more = true
 	}
 	e.emit(Event{
 		Kind:      EventPlanReady,
@@ -107,7 +132,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			Stats:     ledger.Stats(),
 		})
 
-		res, err := e.executeMicroTask(ctx, taskBudget, goal, task, results)
+		res, err := e.executeMicroTask(ctx, taskBudget, active, task, results)
 		if err != nil {
 			return RunResult{}, fmt.Errorf("micro-task %q failed: %w", task.ID, err)
 		}
@@ -136,16 +161,78 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				})
 			}
 		}
+		if id, page, ok := builtin.DocRemainder(ctx); ok && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+			kid := MicroTask{
+				ID:       task.ID + "_pages",
+				Goal:     fmt.Sprintf("Process ingested document %s from page %d through the last page. Every item on a page must be covered.", id, page),
+				DoneWhen: "every remaining page has been processed",
+				Tools:    []string{},
+				DocID:    id,
+				DocFrom:  page,
+				Depth:    task.Depth,
+			}
+			tasks = insertTasks(tasks, idx+1, []MicroTask{kid})
+			e.emit(Event{
+				Kind:      EventPlanReady,
+				Message:   fmt.Sprintf("continue document %s at page %d", id, page),
+				TaskTotal: len(tasks),
+				Stats:     ledger.Stats(),
+			})
+		}
+		if kids := followUpTasks(task, res, results); len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
+			tasks = insertTasks(tasks, idx+1, kids)
+			e.emit(Event{
+				Kind:      EventPlanReady,
+				Message:   fmt.Sprintf("execute %d planned step(s) from %s", len(kids), task.ID),
+				TaskTotal: len(tasks),
+				Stats:     ledger.Stats(),
+			})
+		}
+		if idx == len(tasks)-1 && (more || adapt || needsAnotherSlice(results)) && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+			nextLimit := maxSliceTasks
+			if adapt {
+				nextLimit = 1
+			}
+			next, nextMore, err := e.planTasks(ctx, ledger, nextSlicePrompt(active, results), nextLimit, false)
+			if err != nil {
+				return RunResult{}, err
+			}
+			next = freshTasks(next, results)
+			if len(next) > 0 && ledger.Stats().TasksStarted+len(next) <= e.cfg.MaxMicroTasks {
+				more = nextMore
+				tasks = append(tasks, next...)
+				e.emit(Event{
+					Kind:      EventPlanReady,
+					Message:   fmt.Sprintf("next %d micro-task(s)", len(next)),
+					TaskTotal: len(tasks),
+					Stats:     ledger.Stats(),
+				})
+			}
+		}
 	}
 
-	// Fast path: single micro-task output is already the final answer.
+	var verification *checkpoint.Verification
+	if len(changedPaths(results)) > 0 {
+		e.emit(Event{Kind: EventPlanReady, Message: "verifier: confirming changes before done", TaskTotal: len(tasks), Stats: ledger.Stats()})
+		verification, results, err = e.verifyAndPatch(ctx, ledger, active, results)
+		if err != nil {
+			return RunResult{}, err
+		}
+	}
+	e.saveCheckpoint(goal, results, more, verification)
+	status := runStatus(results)
+	if verification != nil && !verification.Confirmed {
+		status = "unverified"
+	}
+
 	if len(results) == 1 {
 		return RunResult{
-			Status:  "completed",
-			Answer:  results[0].Output,
-			Tasks:   results,
-			Stats:   ledger.Stats(),
-			Planned: len(tasks),
+			Status:       status,
+			Answer:       results[0].Output,
+			Tasks:        results,
+			Stats:        ledger.Stats(),
+			Planned:      len(tasks),
+			Verification: verification,
 		}, nil
 	}
 
@@ -162,12 +249,145 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	}
 
 	return RunResult{
-		Status:  "completed",
-		Answer:  answer,
-		Tasks:   results,
-		Stats:   ledger.Stats(),
-		Planned: len(tasks),
+		Status:       status,
+		Answer:       answer,
+		Tasks:        results,
+		Stats:        ledger.Stats(),
+		Planned:      len(tasks),
+		Verification: verification,
 	}, nil
+}
+
+func followUpTasks(task MicroTask, res TaskResult, done []TaskResult) []MicroTask {
+	if res.Status == "failed" {
+		return nil
+	}
+	items := unexecutedPlan(res.Output)
+	if len(items) == 0 && looksLikeDeferredWork(res.Output) && res.ToolCalls == 0 {
+		items = []string{"Do the next concrete action only. Do not restate the plan."}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) > maxSliceTasks {
+		items = items[:maxSliceTasks]
+	}
+	seen := map[string]bool{textutil.CompactWhitespace(task.Goal): true}
+	for _, prev := range done {
+		seen[textutil.CompactWhitespace(prev.Task.Goal)] = true
+	}
+	kids := make([]MicroTask, 0, len(items))
+	for i, item := range items {
+		item = textutil.CompactWhitespace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		kids = append(kids, MicroTask{
+			ID:       fmt.Sprintf("%s_do%d", task.ID, i+1),
+			Goal:     item,
+			DoneWhen: "that one action is done",
+			Tools:    []string{},
+			Depth:    task.Depth,
+		})
+	}
+	return kids
+}
+
+func needsAnotherSlice(results []TaskResult) bool {
+	if len(results) == 0 {
+		return false
+	}
+	last := results[len(results)-1]
+	if last.Status == "failed" {
+		return true
+	}
+	return len(unexecutedPlan(last.Output)) > 0 || looksLikeDeferredWork(last.Output)
+}
+
+func nextSlicePrompt(goal string, results []TaskResult) string {
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "Goal: %s\nDone:\n", clip(goal, 400))
+	start := 0
+	if len(results) > 4 {
+		start = len(results) - 4
+	}
+	for _, res := range results[start:] {
+		fmt.Fprintf(&buf, "- %s\n", clip(res.Output, 160))
+	}
+	buf.WriteString("Return only the next 1 to 3 actions. If the goal is finished, return {\"more\":false,\"tasks\":[]}.")
+	return buf.String()
+}
+
+func freshTasks(tasks []MicroTask, done []TaskResult) []MicroTask {
+	seen := map[string]bool{}
+	for _, res := range done {
+		seen[textutil.CompactWhitespace(res.Task.Goal)] = true
+	}
+	out := make([]MicroTask, 0, len(tasks))
+	for i, task := range tasks {
+		goal := textutil.CompactWhitespace(task.Goal)
+		if goal == "" || seen[goal] {
+			continue
+		}
+		seen[goal] = true
+		task.ID = fmt.Sprintf("n%d_%s", len(done)+i+1, task.ID)
+		task.DependsOn = nil
+		if i > 0 && len(out) > 0 {
+			task.DependsOn = []string{out[len(out)-1].ID}
+		}
+		out = append(out, task)
+	}
+	return out
+}
+
+func unexecutedPlan(text string) []string {
+	var items []string
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lines = append(lines, line)
+		if rest, ok := strings.CutPrefix(line, "- [ ]"); ok {
+			if item := strings.TrimSpace(rest); item != "" {
+				items = append(items, item)
+			}
+		}
+	}
+	if len(items) > 0 {
+		return items
+	}
+	var numbered []string
+	for _, line := range lines {
+		if len(line) < 3 || line[0] < '1' || line[0] > '9' {
+			continue
+		}
+		if strings.HasPrefix(line[1:], ". ") || strings.HasPrefix(line[1:], ") ") {
+			if item := strings.TrimSpace(line[2:]); item != "" {
+				numbered = append(numbered, item)
+			}
+		}
+	}
+	if len(numbered) >= 2 && len(numbered)*2 >= len(lines) {
+		return numbered
+	}
+	return nil
+}
+
+func runStatus(results []TaskResult) string {
+	if len(results) == 0 {
+		return "incomplete"
+	}
+	last := results[len(results)-1]
+	if last.Status == "failed" {
+		return "incomplete"
+	}
+	if len(unexecutedPlan(last.Output)) > 0 || looksLikeDeferredWork(last.Output) {
+		return "incomplete"
+	}
+	return "completed"
 }
 
 // RunWithConfig executes the full pipeline with per-run overrides, structured schema validation,
@@ -306,27 +526,34 @@ func (e *Engine) executeMicroTask(
 	done []TaskResult,
 ) (TaskResult, error) {
 	// One to three schemas. nil must never reach Specs: nil means every tool.
+	if task.DocID != "" {
+		return e.walkDocument(ctx, tb, overallGoal, task)
+	}
+
 	bound := boundToolNames(task.Tools)
 	task.Tools = bound
-	toolIndex := e.toolIndex()
+	toolIndex := ""
+	if len(bound) == 0 {
+		toolIndex = strings.Join(e.tools.Names(), ", ")
+	}
+	if catalog := builtin.DocCatalog(ctx); catalog != "" {
+		if toolIndex != "" {
+			toolIndex += "\n"
+		}
+		toolIndex += "ingested_documents:\n" + catalog
+	}
 
 	observation := ""
 	nudge := ""
 	nudged := false
-	repairs := 0
-	repairLimit := e.cfg.MaxRetries
-	if repairLimit < 0 {
-		repairLimit = 0
-	}
-	if repairLimit > 3 {
-		repairLimit = 3
-	}
-	constrainNext := false
+	forced := false
+	closing := false
 
 	toolCallsCount := 0
 	var trace []ToolTraceItem
 	failCount := map[string]int{}
 
+	checklist := readChecklist(e.cfg.WorkspaceRoot)
 	for {
 		if _, err := tb.NextStep(); err != nil {
 			return TaskResult{}, err
@@ -334,64 +561,80 @@ func (e *Engine) executeMicroTask(
 
 		var allowedSpecs []llm.ToolSpec
 		var format json.RawMessage
-		if constrainNext {
-			format = jsonObjectFormat
-			constrainNext = false
+		var resp llm.ChatResponse
+		prescribed := task.ForceCommand != "" && !forced && toolCallsCount == 0 && len(task.Tools) > 0
+		if prescribed {
+			forced = true
+			resp.ToolCalls = []llm.ToolCall{{
+				ID:        "prescribed",
+				Name:      task.Tools[0],
+				Arguments: prescribedArgs(task),
+			}}
 		} else {
-			allowedSpecs = e.tools.Specs(bound)
-		}
+			if closing {
+				format = jsonObjectFormat
+			}
+			if !closing {
+				allowedSpecs = e.tools.Specs(bound)
+			}
 
-		messages := []llm.Message{
-			{Role: llm.RoleSystem, Content: workerSystemPrompt},
-			{Role: llm.RoleUser, Content: renderTaskPrompt(overallGoal, task, done, observation, toolIndex, nudge)},
-		}
-		nudge = ""
+			messages := []llm.Message{
+				{Role: llm.RoleSystem, Content: workerSystemPrompt},
+				{Role: llm.RoleUser, Content: renderTaskPrompt(overallGoal, task, done, observation, toolIndex, nudge, checklist)},
+			}
+			nudge = ""
 
-		promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, allowedSpecs)
-		if err != nil {
-			return TaskResult{}, fmt.Errorf("count task tokens: %w", err)
-		}
-		if err := tb.CheckPrompt(promptTokens); err != nil {
-			return TaskResult{}, err
-		}
+			promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, allowedSpecs)
+			if err != nil {
+				return TaskResult{}, fmt.Errorf("count task tokens: %w", err)
+			}
+			if err := tb.CheckPrompt(promptTokens); err != nil {
+				return TaskResult{}, err
+			}
 
-		maxOut := e.clampCompletionTokens(promptTokens, maxWorkerOutputTokens)
-		if maxOut < 64 {
-			return TaskResult{}, fmt.Errorf("%w: prompt (%d tokens) leaves insufficient completion room",
-				budget.ErrTaskContextExceeded, promptTokens)
-		}
+			maxOut := e.clampCompletionTokens(promptTokens, maxWorkerOutputTokens)
+			if maxOut < 64 {
+				return TaskResult{}, fmt.Errorf("%w: prompt (%d tokens) leaves insufficient completion room",
+					budget.ErrTaskContextExceeded, promptTokens)
+			}
 
-		resp, err := e.provider.Chat(ctx, llm.ChatRequest{
-			Model:          e.cfg.Model,
-			Messages:       messages,
-			Tools:          allowedSpecs,
-			MaxTokens:      maxOut,
-			Temperature:    e.cfg.Temperature,
-			ResponseFormat: format,
-		})
-		if err != nil {
-			return TaskResult{}, err
-		}
-		if err := tb.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
-			return TaskResult{}, err
-		}
-		if strings.TrimSpace(resp.Reasoning) != "" {
-			builtin.RememberThought(ctx, textutil.TruncateBytes(resp.Reasoning, 240))
-			e.emit(Event{
-				Kind:    EventToken,
-				TaskID:  task.ID,
-				Message: "thinking: " + textutil.TruncateBytes(resp.Reasoning, 180),
+			chatResp, err := e.provider.Chat(ctx, llm.ChatRequest{
+				Model:          e.cfg.Model,
+				Messages:       messages,
+				Tools:          allowedSpecs,
+				MaxTokens:      maxOut,
+				Temperature:    e.cfg.Temperature,
+				ResponseFormat: format,
 			})
-		}
-		if strings.TrimSpace(resp.Content) != "" {
-			e.emit(Event{
-				Kind:    EventToken,
-				TaskID:  task.ID,
-				Message: textutil.TruncateBytes(resp.Content, 240),
-			})
+			if err != nil {
+				return TaskResult{}, err
+			}
+			resp = chatResp
+			if err := tb.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
+				return TaskResult{}, err
+			}
+			if strings.TrimSpace(resp.Reasoning) != "" {
+				builtin.RememberThought(ctx, textutil.TruncateBytes(resp.Reasoning, 240))
+				e.emit(Event{
+					Kind:    EventToken,
+					TaskID:  task.ID,
+					Message: "thinking: " + textutil.TruncateBytes(resp.Reasoning, 180),
+				})
+			}
+			if strings.TrimSpace(resp.Content) != "" {
+				e.emit(Event{
+					Kind:    EventToken,
+					TaskID:  task.ID,
+					Message: textutil.TruncateBytes(resp.Content, 240),
+				})
+			}
 		}
 
-		if len(resp.ToolCalls) == 0 && looksLikeToolMarkup(resp.Content) {
+		if closing {
+			resp.ToolCalls = nil
+		}
+
+		if len(resp.ToolCalls) == 0 && looksLikeToolMarkup(resp.Content) && !closing {
 			if !nudged {
 				nudged = true
 				observation = "The previous reply was a broken tool call, not an answer. Invoke the tool through the tool interface."
@@ -409,33 +652,29 @@ func (e *Engine) executeMicroTask(
 		}
 
 		if len(resp.ToolCalls) == 0 {
-			status, summary, artifact, kind := classifyAnswer(resp.Content)
-			if kind == "invalid" && repairs < repairLimit {
-				repairs++
-				observation = "invalid JSON. Reply with only the status object. Snippet: " + clip(resp.Content, 240)
-				constrainNext = true
-				continue
+			if toolCallsCount > 0 || closing || len(bound) == 0 {
+				return finishMicroTask(task, tb, resp.Content, resp.Reasoning, observation, trace, toolCallsCount), nil
 			}
-			if kind == "prose" && !nudged && toolCallsCount == 0 && len(bound) > 0 && looksLikeDeferredWork(resp.Content) {
+			if len(bound) == 1 && !e.toolNeedsArguments(bound[0]) {
+				resp.ToolCalls = []llm.ToolCall{{
+					ID:        "bound",
+					Name:      bound[0],
+					Arguments: json.RawMessage(`{}`),
+				}}
+			} else if !nudged {
 				nudged = true
-				nudge = "Call the bound tool now."
+				nudge = "Call " + bound[0] + " now. Do not describe the call."
 				continue
+			} else {
+				return TaskResult{
+					Task:       task,
+					Status:     "failed",
+					Output:     taskOutput("failed", "the model did not call the bound tool", ""),
+					TokensUsed: tb.TokensUsed(),
+					ToolCalls:  toolCallsCount,
+					ToolTrace:  trace,
+				}, nil
 			}
-			if summary == "" {
-				summary = textutil.CompactWhitespace(resp.Reasoning)
-			}
-			if status == "" {
-				status = "ok"
-			}
-			return TaskResult{
-				Task:       task,
-				Status:     status,
-				Output:     taskOutput(status, summary, artifact),
-				Artifact:   artifact,
-				TokensUsed: tb.TokensUsed(),
-				ToolCalls:  toolCallsCount,
-				ToolTrace:  trace,
-			}, nil
 		}
 
 		tc := resp.ToolCalls[0]
@@ -496,6 +735,21 @@ func (e *Engine) executeMicroTask(
 			toolOut = compressed
 		}
 		toolOut = textutil.TruncateBytes(textutil.CompactWhitespace(toolOut), perToolCap)
+		if docID, ok := builtin.TakePendingDoc(ctx); ok {
+			trace = append(trace, ToolTraceItem{
+				TaskID: task.ID,
+				Tool:   tc.Name,
+				Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
+				Output: textutil.TruncateBytes(toolOut, 240),
+				Error:  errStr,
+			})
+			task.DocID = docID
+			task.DocFrom = 1
+			walked, err := e.walkDocument(ctx, tb, overallGoal, task)
+			walked.ToolCalls += toolCallsCount
+			walked.ToolTrace = append(trace, walked.ToolTrace...)
+			return walked, err
+		}
 		if len(resp.ToolCalls) > 1 {
 			toolOut += " Ignored extra tool calls. One action per step."
 		}
@@ -511,9 +765,239 @@ func (e *Engine) executeMicroTask(
 			Output: textutil.TruncateBytes(toolOut, 240),
 			Error:  errStr,
 		})
-		// Drop the raw chat history. The next turn sees only this observation.
+		if execErr != nil && !forced && failCount[tc.Name] <= e.cfg.MaxRetries {
+			observation = toolOut
+			nudge = "The tool failed. Call it once with corrected arguments."
+			continue
+		}
+		if forced {
+			status := "ok"
+			if execErr != nil {
+				status = "failed"
+			}
+			return TaskResult{
+				Task:       task,
+				Status:     status,
+				Output:     taskOutput(status, textutil.CompactWhitespace(toolOut), ""),
+				TokensUsed: tb.TokensUsed(),
+				ToolCalls:  toolCallsCount,
+				ToolTrace:  trace,
+			}, nil
+		}
+		// One successful tool call ends the action. The next turn only summarizes it.
+		closing = execErr == nil
 		observation = toolOut
+		if execErr != nil {
+			return TaskResult{
+				Task:       task,
+				Status:     "failed",
+				Output:     taskOutput("failed", textutil.CompactWhitespace(toolOut), ""),
+				TokensUsed: tb.TokensUsed(),
+				ToolCalls:  toolCallsCount,
+				ToolTrace:  trace,
+			}, nil
+		}
 	}
+}
+
+func (e *Engine) toolNeedsArguments(name string) bool {
+	specs := e.tools.Specs([]string{name})
+	if len(specs) != 1 {
+		return true
+	}
+	var doc struct {
+		Required []string `json:"required"`
+	}
+	if err := json.Unmarshal(specs[0].Parameters, &doc); err != nil {
+		return true
+	}
+	return len(doc.Required) > 0
+}
+
+func finishMicroTask(task MicroTask, tb *budget.TaskBudget, content, reasoning, observation string, trace []ToolTraceItem, toolCalls int) TaskResult {
+	status, summary, artifact, kind := classifyAnswer(content)
+	if (kind == "invalid" || kind == "empty" || summary == "") && strings.TrimSpace(observation) != "" {
+		summary = textutil.CompactWhitespace(observation)
+		artifact = ""
+		status = "ok"
+		for i := len(trace) - 1; i >= 0; i-- {
+			if trace[i].Error != "" {
+				status = "failed"
+				break
+			}
+		}
+	} else if summary == "" {
+		summary = textutil.CompactWhitespace(reasoning)
+	}
+	if status == "" {
+		if kind == "invalid" || kind == "empty" {
+			status = "failed"
+		} else {
+			status = "ok"
+		}
+	}
+	if summary == "" {
+		summary = "the model did not return a usable result"
+		status = "failed"
+	}
+	return TaskResult{
+		Task:       task,
+		Status:     status,
+		Output:     taskOutput(status, summary, artifact),
+		Artifact:   artifact,
+		TokensUsed: tb.TokensUsed(),
+		ToolCalls:  toolCalls,
+		ToolTrace:  trace,
+	}
+}
+
+func (e *Engine) walkDocument(ctx context.Context, tb *budget.TaskBudget, goal string, task MicroTask) (TaskResult, error) {
+	total := builtin.DocPageCount(ctx, task.DocID)
+	start := task.DocFrom
+	if start < 1 {
+		start = 1
+	}
+	if total == 0 || start > total {
+		return TaskResult{
+			Task:   task,
+			Status: "ok",
+			Output: "document " + task.DocID + " has no further pages",
+		}, nil
+	}
+
+	var trace []ToolTraceItem
+	processed := 0
+	for page := start; page <= total; page++ {
+		if _, err := tb.NextStep(); err != nil {
+			if errors.Is(err, budget.ErrMaxTaskStepsExceeded) {
+				builtin.MarkDocRemainder(ctx, task.DocID, page)
+				return TaskResult{
+					Task:       task,
+					Status:     "ok",
+					Output:     fmt.Sprintf("Processed %d pages of document %s. Continuing at page %d of %d.", processed, task.DocID, page, total),
+					Artifact:   task.DocID,
+					TokensUsed: tb.TokensUsed(),
+					ToolTrace:  trace,
+				}, nil
+			}
+			return TaskResult{}, err
+		}
+
+		body := builtin.DocPage(ctx, task.DocID, page)
+		user := fmt.Sprintf("current_goal: %s\nactive_task: process document %s page %d of %d\ndone_when: the artifact mentions every endpoint or schema on this page\npage:\n%s\nEvery item on this page is stored. Summarize each one in the artifact.",
+			clip(goal, maxStateGoalBytes), task.DocID, page, total, body)
+		messages := []llm.Message{
+			{Role: llm.RoleSystem, Content: workerSystemPrompt},
+			{Role: llm.RoleUser, Content: user},
+		}
+		promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, nil)
+		if err != nil {
+			return TaskResult{}, err
+		}
+		if err := tb.CheckPrompt(promptTokens); err != nil {
+			builtin.MarkDocRemainder(ctx, task.DocID, page)
+			return TaskResult{
+				Task:       task,
+				Status:     "ok",
+				Output:     fmt.Sprintf("Processed %d pages of document %s. Page %d remains stored for a later step.", processed, task.DocID, page),
+				Artifact:   task.DocID,
+				TokensUsed: tb.TokensUsed(),
+				ToolTrace:  trace,
+			}, nil
+		}
+		resp, err := e.provider.Chat(ctx, llm.ChatRequest{
+			Model:          e.cfg.Model,
+			Messages:       messages,
+			MaxTokens:      e.clampCompletionTokens(promptTokens, maxWorkerOutputTokens),
+			Temperature:    e.cfg.Temperature,
+			ResponseFormat: jsonObjectFormat,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return TaskResult{}, err
+			}
+			builtin.MarkDocRemainder(ctx, task.DocID, page)
+			return TaskResult{
+				Task:       task,
+				Status:     "ok",
+				Output:     fmt.Sprintf("Processed %d pages of document %s. Continuing at page %d after a model error.", processed, task.DocID, page),
+				Artifact:   task.DocID,
+				TokensUsed: tb.TokensUsed(),
+				ToolTrace:  trace,
+			}, nil
+		}
+		if err := tb.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
+			builtin.MarkDocRemainder(ctx, task.DocID, page)
+			return TaskResult{
+				Task:       task,
+				Status:     "ok",
+				Output:     fmt.Sprintf("Processed %d pages of document %s. Continuing at page %d.", processed, task.DocID, page),
+				Artifact:   task.DocID,
+				TokensUsed: tb.TokensUsed(),
+				ToolTrace:  trace,
+			}, nil
+		}
+		status, summary, artifact, kind := classifyAnswer(resp.Content)
+		failed := kind == "invalid" || kind == "empty" || status == "failed" || strings.TrimSpace(summary) == ""
+		extract := summary
+		if artifact != "" {
+			extract = strings.TrimSpace(summary + " | " + artifact)
+		}
+		switch builtin.NoteDocPage(ctx, task.DocID, page, extract, failed) {
+		case "retry":
+			return TaskResult{
+				Task:       task,
+				Status:     "ok",
+				Output:     fmt.Sprintf("Document %s page %d needs another pass. Earlier pages: %d.", task.DocID, page, processed),
+				Artifact:   task.DocID,
+				TokensUsed: tb.TokensUsed(),
+				ToolTrace:  trace,
+			}, nil
+		case "done":
+			processed++
+			e.emit(Event{
+				Kind:    EventToolResult,
+				TaskID:  task.ID,
+				Message: fmt.Sprintf("document %s page %d/%d processed", task.DocID, page, total),
+			})
+			return TaskResult{
+				Task:       task,
+				Status:     "ok",
+				Output:     fmt.Sprintf("Processed all %d pages of document %s. Read any tag or schema with json_doc.", total, task.DocID),
+				Artifact:   task.DocID,
+				TokensUsed: tb.TokensUsed(),
+				ToolCalls:  processed,
+				ToolTrace:  trace,
+			}, nil
+		default:
+			processed++
+			e.emit(Event{
+				Kind:    EventToolResult,
+				TaskID:  task.ID,
+				Message: fmt.Sprintf("document %s page %d/%d processed", task.DocID, page, total),
+			})
+			if page < total {
+				builtin.MarkDocRemainder(ctx, task.DocID, page+1)
+				return TaskResult{
+					Task:       task,
+					Status:     "ok",
+					Output:     fmt.Sprintf("Processed page %d of %d of document %s. Continuing at page %d.", page, total, task.DocID, page+1),
+					Artifact:   task.DocID,
+					TokensUsed: tb.TokensUsed(),
+					ToolCalls:  processed,
+					ToolTrace:  trace,
+				}, nil
+			}
+		}
+	}
+	return TaskResult{
+		Task:       task,
+		Status:     "ok",
+		Output:     fmt.Sprintf("Processed all %d pages of document %s. Read any tag or schema with json_doc.", total, task.DocID),
+		Artifact:   task.DocID,
+		TokensUsed: tb.TokensUsed(),
+		ToolTrace:  trace,
+	}, nil
 }
 
 func (e *Engine) recoverFailedTask(ctx context.Context, ledger *budget.Ledger, task MicroTask, res TaskResult) []MicroTask {

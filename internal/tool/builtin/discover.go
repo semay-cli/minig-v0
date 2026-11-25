@@ -120,7 +120,7 @@ func toolCategory(name string) string {
 		return "git"
 	case "postgres":
 		return "data"
-	case "think", "plan", "list_available_tools", "get_tool_schema", "session_scratchpad":
+	case "think", "plan", "list_available_tools", "get_tool_schema", "session_scratchpad", "json_doc", "finish_task":
 		return "agent"
 	case "workspace_terminal", "sandbox_python":
 		return "compute"
@@ -153,4 +153,8 @@ var toolExamples = map[string]string{
 	"postgres":             `{"action":"tables"}`,
 	"think":                `{"thought":"read the file, then edit the function"}`,
 	"plan":                 `{"action":"list"}`,
+	"json_doc":             `{"operation":"read","doc_id":"d1","tag":"Apps"}`,
+	"finish_task":          `{"summary":"tsc, npm run build, and preview returned 200"}`,
+	"generate_ui":          `{"spec_path":"spec/doc.json"}`,
+	"workspace_terminal":   `{"command":"npm run build","timeout_seconds":180}`,
 }

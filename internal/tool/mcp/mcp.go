@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/tool"
+	"github.com/semay-cli/minig-v0/internal/tool/builtin"
 )
 
 const (
@@ -324,7 +325,15 @@ func (b *bridgedTool) Description() string         { return b.description }
 func (b *bridgedTool) Parameters() json.RawMessage { return b.parameters }
 func (b *bridgedTool) ReadOnly() bool              { return false }
 func (b *bridgedTool) Execute(ctx context.Context, rawArgs json.RawMessage) (string, error) {
-	return b.client.CallTool(ctx, b.remoteName, rawArgs)
+	out, err := b.client.CallTool(ctx, b.remoteName, rawArgs)
+	if err != nil {
+		return out, err
+	}
+	// Responses over 6 KB go to the page cache; the model reads them with json_doc.
+	if paged, ok := builtin.AbsorbOutput(ctx, b.exposedName, out); ok {
+		return paged, nil
+	}
+	return out, nil
 }
 
 // --- JSON-RPC 2.0 Framing ---
@@ -474,7 +483,7 @@ func (c *Client) readLoop(stdout io.Reader) {
 }
 
 func buildExposedName(serverName, toolName string) string {
-	full := "mcp_" + sanitizeIdentifier(serverName) + "_" + sanitizeIdentifier(toolName)
+	full := "mcp__" + sanitizeIdentifier(serverName) + "__" + sanitizeIdentifier(toolName)
 	if len(full) > 64 {
 		return full[:64]
 	}
