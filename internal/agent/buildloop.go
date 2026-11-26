@@ -147,14 +147,17 @@ func readChecklist(root string) string {
 	if strings.TrimSpace(root) == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(root, "TODO.md"))
-	if err != nil {
-		return ""
+	for _, name := range []string{"TODO.md", "Todo.md", "todo.md"} {
+		raw, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil || strings.TrimSpace(string(raw)) == "" {
+			continue
+		}
+		if len(raw) > 6000 {
+			raw = raw[:6000]
+		}
+		return strings.TrimSpace(string(raw))
 	}
-	if len(raw) > 6000 {
-		raw = raw[:6000]
-	}
-	return strings.TrimSpace(string(raw))
+	return ""
 }
 
 func prescribedArgs(task MicroTask) json.RawMessage {

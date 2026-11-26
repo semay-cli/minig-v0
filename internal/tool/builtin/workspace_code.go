@@ -38,7 +38,7 @@ func (t *workspaceCodeTool) Parameters() json.RawMessage {
 		"required": ["action"],
 		"properties": {
 			"action": {"type": "string", "description": "search, symbols, git_diff, git_log, read, or patch"},
-			"path": {"type": "string", "description": "Workspace-relative path (default '.')"},
+			"path": {"type": "string", "description": "Path relative to the working directory (default '.')"},
 			"query": {"type": "string", "description": "Search text or symbol name"},
 			"old_text": {"type": "string", "description": "Exact text to replace when action is patch"},
 			"new_text": {"type": "string", "description": "Replacement text when action is patch"},

@@ -80,34 +80,56 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		return RunResult{}, err
 	}
 
-	if e.wantsAuthorLoop(goal) {
-		res, err := e.runAuthor(ctx, ledger, goal)
-		res.Stats = ledger.Stats()
-		return res, err
+	authorGoal, focus := goal, []string(nil)
+	if stored, f, ok := e.continuation(goal); ok {
+		authorGoal, focus = stored, f
+		msg := "resuming the saved plan in " + e.cfg.WorkspaceRoot
+		if len(focus) > 0 {
+			msg += " (milestones " + strings.Join(focus, ", ") + ")"
+		}
+		e.emit(Event{Kind: EventPlanReady, Message: msg, Stats: ledger.Stats()})
+	}
+	if e.wantsAuthorLoop(authorGoal) {
+		return e.runAuthorUntilDone(ctx, authorGoal, focus)
 	}
 
 	active := goal
 	adapt := len(goal) > 800
-	if adapt {
-		active, err = e.workingGoal(ctx, ledger, goal)
+	locked := false
+	var tasks []MicroTask
+	var more bool
+	if replay, stop, ok := e.milestoneReplay(goal); ok {
+		if stop != "" {
+			return RunResult{Status: "failed", Answer: stop}, nil
+		}
+		tasks = replay
+		locked = true
+		active = goal + "\nEach active task is one milestone taken from the file named in the request. Carry that milestone out. .minig/state.json is an earlier run record, not this list."
+	} else {
+		if adapt {
+			active, err = e.workingGoal(ctx, ledger, goal)
+			if err != nil {
+				return RunResult{}, err
+			}
+		}
+		active += e.resumeNote(goal)
+		limit := maxSliceTasks
+		if adapt {
+			limit = 1
+		}
+		tasks, more, err = e.planTasks(ctx, ledger, active, limit, true)
 		if err != nil {
 			return RunResult{}, err
 		}
-	}
-	active += e.resumeNote(goal)
-	limit := maxSliceTasks
-	if adapt {
-		limit = 1
-	}
-	tasks, more, err := e.planTasks(ctx, ledger, active, limit, true)
-	if err != nil {
-		return RunResult{}, err
+		if len(tasks) == 0 {
+			return RunResult{}, errors.New("planner returned no tasks")
+		}
+		if adapt {
+			more = true
+		}
 	}
 	if len(tasks) == 0 {
 		return RunResult{}, errors.New("planner returned no tasks")
-	}
-	if adapt {
-		more = true
 	}
 	e.emit(Event{
 		Kind:      EventPlanReady,
@@ -185,16 +207,18 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				Stats:     ledger.Stats(),
 			})
 		}
-		if kids := followUpTasks(task, res, results); len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
-			tasks = insertTasks(tasks, idx+1, kids)
-			e.emit(Event{
-				Kind:      EventPlanReady,
-				Message:   fmt.Sprintf("execute %d planned step(s) from %s", len(kids), task.ID),
-				TaskTotal: len(tasks),
-				Stats:     ledger.Stats(),
-			})
+		if !locked {
+			if kids := followUpTasks(task, res, results); len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
+				tasks = insertTasks(tasks, idx+1, kids)
+				e.emit(Event{
+					Kind:      EventPlanReady,
+					Message:   fmt.Sprintf("execute %d planned step(s) from %s", len(kids), task.ID),
+					TaskTotal: len(tasks),
+					Stats:     ledger.Stats(),
+				})
+			}
 		}
-		if idx == len(tasks)-1 && (more || adapt || needsAnotherSlice(results)) && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+		if !locked && idx == len(tasks)-1 && (more || adapt || needsAnotherSlice(results)) && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
 			nextLimit := maxSliceTasks
 			if adapt {
 				nextLimit = 1
@@ -589,7 +613,7 @@ func (e *Engine) executeMicroTask(
 
 			messages := []llm.Message{
 				{Role: llm.RoleSystem, Content: workerSystemPrompt},
-				{Role: llm.RoleUser, Content: renderTaskPrompt(overallGoal, task, done, observation, toolIndex, nudge, checklist)},
+				{Role: llm.RoleUser, Content: renderTaskPrompt(e.cfg.WorkspaceRoot, overallGoal, task, done, observation, toolIndex, nudge, checklist)},
 			}
 			nudge = ""
 
@@ -914,7 +938,7 @@ func (e *Engine) walkDocument(ctx context.Context, tb *budget.TaskBudget, goal s
 		}
 
 		body := builtin.DocPage(ctx, task.DocID, page)
-		user := fmt.Sprintf("current_goal: %s\nactive_task: process document %s page %d of %d\ndone_when: the artifact mentions every endpoint or schema on this page\npage:\n%s\nEvery item on this page is stored. Summarize each one in the artifact.",
+		user := workspaceContext(e.cfg.WorkspaceRoot) + fmt.Sprintf("current_goal: %s\nactive_task: process document %s page %d of %d\ndone_when: the artifact mentions every endpoint or schema on this page\npage:\n%s\nEvery item on this page is stored. Summarize each one in the artifact.",
 			clip(goal, maxStateGoalBytes), task.DocID, page, total, body)
 		messages := []llm.Message{
 			{Role: llm.RoleSystem, Content: workerSystemPrompt},
@@ -1126,8 +1150,8 @@ func formatToolErrorDiagnostic(toolName string, err error) string {
 	if strings.Contains(msg, "old_text not found") || strings.Contains(msg, "DIAGNOSTIC") {
 		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: Inspect the exact lines with read_range to verify whitespace and indentation, then retry edit_file with precise context.", msg)
 	}
-	if strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such file") || strings.Contains(msg, "access path") {
-		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: File or path was not found. Use glob_files, list_dir, or search_text to locate the correct path before retrying.", msg)
+	if strings.Contains(msg, "does not exist") || strings.Contains(msg, "no such file") || strings.Contains(msg, "access path") || strings.Contains(strings.ToLower(msg), "not found") {
+		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: That path is not in the working directory named above. Use list_dir or glob_files there, then read the path that listing shows.", msg)
 	}
 	if strings.Contains(strings.ToLower(msg), "syntax") || strings.Contains(strings.ToLower(msg), "relation") || strings.Contains(strings.ToLower(msg), "column") {
 		return fmt.Sprintf("TOOL EXECUTION FAILED: %s\nRECOVERY GUIDANCE: Database or syntax error. Call postgres with action=tables or action=describe before running the SQL again.", msg)
@@ -1145,7 +1169,7 @@ func (e *Engine) synthesize(ctx context.Context, ledger *budget.Ledger, userGoal
 	messages := []llm.Message{
 		{
 			Role:    llm.RoleSystem,
-			Content: "Synthesize the completed micro-task results into a direct, concise final answer for the user goal.",
+			Content: "Synthesize the completed micro-task results into a direct answer for the user goal. Say a milestone was rerun only when a completed step carried that milestone out. If the source file was empty or missing, say so. .minig/state.json is not the user's milestone list.",
 		},
 		{
 			Role:    llm.RoleUser,

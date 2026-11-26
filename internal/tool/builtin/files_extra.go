@@ -27,7 +27,7 @@ func (t *globFilesTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["pattern"],
 		"properties": {
-			"pattern": {"type": "string", "description": "Glob pattern, relative to the workspace"},
+			"pattern": {"type": "string", "description": "Glob pattern, relative to the working directory"},
 			"path": {"type": "string", "description": "Directory to search (default .)"},
 			"limit": {"type": "integer", "description": "Maximum matches (default 80, max 200)"}
 		}
@@ -143,7 +143,7 @@ func (t *createFileTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path", "content"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative file path to create"},
+			"path": {"type": "string", "description": "File path relative to the working directory"},
 			"content": {"type": "string", "description": "Initial UTF-8 text. May be empty."}
 		}
 	}`)
@@ -201,7 +201,7 @@ func (t *mkdirTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative directory path"}
+			"path": {"type": "string", "description": "Directory path relative to the working directory"}
 		}
 	}`)
 }

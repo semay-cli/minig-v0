@@ -14,7 +14,10 @@ import (
 // milestones and, when each milestone starts, its steps. Go only stores the
 // plan, runs the steps, and enforces the checks.
 type agentPlan struct {
-	GoalHash   string      `json:"goal_hash"`
+	GoalHash string `json:"goal_hash"`
+	// Goal is the request the plan was made for, so a short follow-up such as
+	// "rerun milestone 17" can resume it.
+	Goal       string      `json:"goal,omitempty"`
 	APIBase    string      `json:"api_base"`
 	Notes      string      `json:"notes"`
 	Milestones []milestone `json:"milestones"`
@@ -291,7 +294,27 @@ var (
 	shadcnAdd     = regexp.MustCompile(`^npx\s+(?:--yes\s+)?shadcn(?:-ui)?(?:@\S+)?\s+add\s+(.+)$`)
 	shadcnInit    = regexp.MustCompile(`^npx\s+(?:--yes\s+)?shadcn(?:-ui)?(?:@\S+)?\s+init\b`)
 	repoShorthand = regexp.MustCompile(`^npm\s+(?:install|i|add)\s+(?:-\S+\s+)*[a-z0-9-]+/[a-z0-9._-]+\s*$`)
+	checkOnly     = regexp.MustCompile(`^(?:npx\s+(?:--yes\s+)?)?(?:tsc|vue-tsc|eslint|vite\s+build)\b|^npm\s+run\s+(?:build|lint|typecheck|type-check|check)\b`)
 )
+
+// isCheckCommand is true for a command that only verifies the project
+// (typecheck, lint, build). Gates and the release run those checks and repair
+// what they report, so such a step is not run or "fixed" on its own.
+func isCheckCommand(cmd string) bool {
+	parts := regexp.MustCompile(`&&|;|\|\|`).Split(cmd, -1)
+	seen := false
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if !checkOnly.MatchString(part) {
+			return false
+		}
+		seen = true
+	}
+	return seen
+}
 
 // normalizeStep turns steps that cannot work here into ones that can, keeping
 // the model's intent: shadcn's CLI needs an import alias and a terminal, so an
@@ -302,6 +325,10 @@ func normalizeStep(st agentStep) (agentStep, bool) {
 		return st, true
 	}
 	cmd := strings.TrimSpace(st.Command)
+	if isCheckCommand(cmd) {
+		st.Status, st.Note = "skipped", "checked by the typecheck gate and the release build"
+		return st, true
+	}
 	if shadcnInit.MatchString(cmd) || (repoShorthand.MatchString(cmd) && strings.Contains(cmd, "shadcn")) {
 		return st, false
 	}

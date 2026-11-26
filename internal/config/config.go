@@ -36,6 +36,9 @@ type Config struct {
 	AllowWrite          bool          `json:"allow_write"`
 	AllowRemoteLLM      bool          `json:"allow_remote_llm"`
 	MaxRetries          int           `json:"max_retries"`
+	// MaxAuthorPasses bounds how many passes a planned build runs before it
+	// returns. 0 keeps going until the plan is finished or the client cancels.
+	MaxAuthorPasses int `json:"max_author_passes"`
 }
 
 // Default returns conservative, resource-efficient defaults tuned for local GGUF models.
@@ -128,6 +131,9 @@ func LoadFromEnv() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.MaxStepsPerTask, err = envInt("MINIG_MAX_STEPS_PER_TASK", cfg.MaxStepsPerTask); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxAuthorPasses, err = envInt("MINIG_MAX_AUTHOR_PASSES", cfg.MaxAuthorPasses); err != nil {
 		return Config{}, err
 	}
 	if cfg.TaskContextTokens, err = envInt("MINIG_TASK_CONTEXT_TOKENS", cfg.TaskContextTokens); err != nil {

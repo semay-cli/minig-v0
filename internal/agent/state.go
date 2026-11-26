@@ -17,6 +17,9 @@ const (
 )
 
 const workerSystemPrompt = `Do the active task in one step.
+The working_directory in the user message is the directory the agent was called from. Paths are relative to it.
+.minig/state.json is an internal record of an earlier run. It is not the user's milestone list. Do not open it.
+If the source file has no text, status is failed. Do not say the milestones were rerun.
 If a tool is bound, call it immediately. Do not describe the call in reasoning.
 After the tool result arrives, answer in one sentence and stop. Do not call the tool again.
 If no tool is bound and the user asked a question, answer in prose.
@@ -43,8 +46,9 @@ func (e *Engine) toolIndex() string {
 	return strings.TrimRight(buf.String(), "\n")
 }
 
-func renderTaskPrompt(goal string, task MicroTask, done []TaskResult, observation, toolIndex, nudge, checklist string) string {
+func renderTaskPrompt(root, goal string, task MicroTask, done []TaskResult, observation, toolIndex, nudge, checklist string) string {
 	var buf strings.Builder
+	buf.WriteString(workspaceContext(root))
 	if item := checklistFocus(checklist); item != "" {
 		fmt.Fprintf(&buf, "next_checklist_item: %s\n", clip(item, maxStateGoalBytes))
 	}

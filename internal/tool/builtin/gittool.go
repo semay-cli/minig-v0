@@ -33,7 +33,7 @@ func (t *gitTool) Parameters() json.RawMessage {
 		"required": ["action"],
 		"properties": {
 			"action": {"type": "string", "description": "status, diff, log, show, blame, branch, add, commit, or checkout"},
-			"path": {"type": "string", "description": "Workspace-relative path for diff, blame, or add"},
+			"path": {"type": "string", "description": "Path relative to the working directory for diff, blame, or add"},
 			"paths": {"type": "array", "items": {"type": "string"}, "description": "Paths to git add"},
 			"rev": {"type": "string", "description": "Revision for show or log (default HEAD)"},
 			"staged": {"type": "boolean", "description": "When true, diff the index"},

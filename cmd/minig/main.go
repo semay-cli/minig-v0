@@ -119,6 +119,10 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		cfg.AllowWrite = true
 	}
 	cfg.ServerPort = port
+	if cmd == "" && !workspaceFlag && os.Getenv("MINIG_WORKSPACE") == "" && cfg.WorkspaceMode == "local" {
+		// Run from anywhere: a follow-up goal finds the project it belongs to.
+		cfg.WorkspaceRoot = agent.ResolveWorkspace(cfg.WorkspaceRoot, strings.Join(fs.Args(), " "))
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return err

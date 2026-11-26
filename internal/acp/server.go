@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,14 +162,7 @@ func (s *Server) handle(ctx context.Context, msg inbound) {
 			"authMethods":       []any{},
 		})
 	case "session/new":
-		cwd := s.cfg.WorkspaceRoot
-		var params struct {
-			Cwd string `json:"cwd"`
-		}
-		_ = json.Unmarshal(msg.Params, &params)
-		if strings.TrimSpace(params.Cwd) != "" {
-			cwd = params.Cwd
-		}
+		cwd := sessionCwd(msg.Params, s.cfg.WorkspaceRoot)
 		if strings.TrimSpace(cwd) == "" {
 			_ = s.fail(msg.ID, -32602, "cwd is required")
 			return
@@ -224,7 +219,19 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 	sess.cancel = cancel
 	cwd := sess.cwd
 	sess.mu.Unlock()
+	if prompted := sessionCwd(msg.Params, ""); prompted != "" {
+		cwd = prompted
+	}
 	defer cancel()
+	// The client's folder is the starting point; a path in the prompt or a
+	// nearby minig plan narrows it to the project the request is about.
+	if resolved := agent.ResolveWorkspace(cwd, text); resolved != "" && resolved != cwd {
+		s.notifyUpdate(params.SessionID, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": "Working in " + resolved + "\n"},
+		})
+		cwd = resolved
+	}
 
 	ws, err := safety.NewWorkspace(cwd)
 	if err != nil {
@@ -243,8 +250,12 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 		_ = s.reply(msg.ID, map[string]any{"stopReason": "cancelled"})
 		return
 	}
+	sess.mu.Lock()
+	sess.cwd = ws.Root()
+	sess.mu.Unlock()
+
 	if command.IsSlash(text) {
-		reply := command.Execute(text, s.commandEnv(reg, params.SessionID))
+		reply := command.Execute(text, s.commandEnv(reg, params.SessionID, ws.Root()))
 		s.notifyUpdate(params.SessionID, map[string]any{
 			"sessionUpdate": "agent_message_chunk",
 			"content":       map[string]any{"type": "text", "text": reply},
@@ -256,10 +267,13 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 	s.capMu.Lock()
 	caps := s.caps
 	s.capMu.Unlock()
-	runCtx := builtin.WithEditorDelegate(pctx, &ideDelegate{srv: s, sessionID: params.SessionID, caps: caps})
+	runCtx := builtin.WithEditorDelegate(pctx, &ideDelegate{srv: s, sessionID: params.SessionID, root: ws.Root(), caps: caps})
 	runCtx = builtin.WithScratchpadSession(runCtx, params.SessionID)
 
-	eng, err := agent.NewEngine(s.cfg, s.provider, reg, agent.ObserverFunc(func(ev agent.Event) {
+	cfg := s.cfg
+	cfg.WorkspaceRoot = ws.Root()
+	cfg.WorkspaceMode = "local"
+	eng, err := agent.NewEngine(cfg, s.provider, reg, agent.ObserverFunc(func(ev agent.Event) {
 		s.onEvent(params.SessionID, ev)
 	}))
 	if err != nil {
@@ -287,13 +301,13 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 	_ = s.reply(msg.ID, map[string]any{"stopReason": "end_turn"})
 }
 
-func (s *Server) commandEnv(reg *tool.Registry, sessionID string) command.Env {
+func (s *Server) commandEnv(reg *tool.Registry, sessionID, workspace string) command.Env {
 	listed := make([]command.Tool, 0)
 	for _, item := range reg.MCPDescriptors() {
 		listed = append(listed, command.Tool{Name: item.Name, Description: item.Description, Schema: item.InputSchema})
 	}
 	return command.Env{
-		Workspace: s.cfg.WorkspaceRoot,
+		Workspace: workspace,
 		Model:     s.cfg.Model,
 		LlamaURL:  s.cfg.LlamaURL,
 		Tools:     listed,
@@ -441,6 +455,7 @@ func (s *Server) writeMsg(v any) error {
 type ideDelegate struct {
 	srv       *Server
 	sessionID string
+	root      string
 	caps      clientCaps
 }
 
@@ -449,13 +464,17 @@ func (d *ideDelegate) SupportsWrite() bool    { return d.caps.Write }
 func (d *ideDelegate) SupportsTerminal() bool { return d.caps.Terminal }
 
 func (d *ideDelegate) ReadTextFile(ctx context.Context, path string, line, limit int) (string, error) {
+	abs, err := d.absPath(path)
+	if err != nil {
+		return "", err
+	}
 	var res struct {
 		Content string `json:"content"`
 		Text    string `json:"text"`
 	}
 	params := map[string]any{
 		"sessionId": d.sessionID,
-		"path":      path,
+		"path":      abs,
 	}
 	if line > 0 {
 		params["line"] = line
@@ -483,10 +502,14 @@ func (d *ideDelegate) ReadTextFile(ctx context.Context, path string, line, limit
 }
 
 func (d *ideDelegate) WriteTextFile(ctx context.Context, path, content string) (string, error) {
+	abs, err := d.absPath(path)
+	if err != nil {
+		return "", err
+	}
 	var res map[string]any
-	err := d.srv.call(ctx, "fs/write_text_file", map[string]any{
+	err = d.srv.call(ctx, "fs/write_text_file", map[string]any{
 		"sessionId": d.sessionID,
-		"path":      path,
+		"path":      abs,
 		"content":   content,
 	}, &res)
 	if err != nil {
@@ -496,15 +519,19 @@ func (d *ideDelegate) WriteTextFile(ctx context.Context, path, content string) (
 }
 
 func (d *ideDelegate) CreateTerminal(ctx context.Context, command, cwd string) (string, error) {
+	abs, err := d.absPath(cwd)
+	if err != nil {
+		return "", err
+	}
 	var res struct {
 		Output     string `json:"output"`
 		TerminalID string `json:"terminalId"`
 		ExitCode   *int   `json:"exitCode"`
 	}
-	err := d.srv.call(ctx, "terminal/create", map[string]any{
+	err = d.srv.call(ctx, "terminal/create", map[string]any{
 		"sessionId": d.sessionID,
 		"command":   command,
-		"cwd":       cwd,
+		"cwd":       abs,
 	}, &res)
 	if err != nil {
 		return "", err
@@ -516,6 +543,44 @@ func (d *ideDelegate) CreateTerminal(ctx context.Context, command, cwd string) (
 		return "terminal " + res.TerminalID, nil
 	}
 	return "terminal created", nil
+}
+
+// absPath turns a model path into the absolute path ACP file and terminal
+// calls require. Zed returns "resource not found" for a relative path such as
+// Todo.md, even when that file is in the session working directory.
+func (d *ideDelegate) absPath(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" || path == "." {
+		if strings.TrimSpace(d.root) == "" {
+			return "", errors.New("working directory is unset")
+		}
+		return filepath.Clean(d.root), nil
+	}
+	if strings.HasPrefix(strings.ToLower(path), "file://") {
+		u, err := url.Parse(path)
+		if err != nil || u.Path == "" {
+			return "", fmt.Errorf("invalid file URI %q", path)
+		}
+		path = u.Path
+	}
+	root := filepath.Clean(strings.TrimSpace(d.root))
+	if root == "" {
+		return "", errors.New("working directory is unset")
+	}
+	var abs string
+	if filepath.IsAbs(path) {
+		abs = filepath.Clean(path)
+	} else {
+		abs = filepath.Clean(filepath.Join(root, path))
+	}
+	rel, err := filepath.Rel(root, abs)
+	if err != nil {
+		return "", err
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q is outside the working directory %s", path, root)
+	}
+	return abs, nil
 }
 
 func parseCaps(params json.RawMessage) clientCaps {
@@ -541,6 +606,23 @@ func parseCaps(params json.RawMessage) clientCaps {
 		Write:    p.ClientCapabilities.FS.WriteTextFile,
 		Terminal: term,
 	}
+}
+
+// sessionCwd reads the directory an IDE passed for this session.
+// Zed and IntelliJ send cwd. workingDirectory and workspace are accepted too.
+func sessionCwd(params json.RawMessage, fallback string) string {
+	var doc struct {
+		Cwd              string `json:"cwd"`
+		WorkingDirectory string `json:"workingDirectory"`
+		Workspace        string `json:"workspace"`
+	}
+	_ = json.Unmarshal(params, &doc)
+	for _, candidate := range []string{doc.Cwd, doc.WorkingDirectory, doc.Workspace} {
+		if strings.TrimSpace(candidate) != "" {
+			return strings.TrimSpace(candidate)
+		}
+	}
+	return fallback
 }
 
 func promptText(raw json.RawMessage) (string, error) {

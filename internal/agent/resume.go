@@ -27,7 +27,7 @@ func (e *Engine) resumeNote(goal string) string {
 		return ""
 	}
 	var buf strings.Builder
-	buf.WriteString("\nResume from .minig/state.json.")
+	buf.WriteString("\nEarlier run of this same request, already summarized here. Do not open .minig/state.json.")
 	if n := len(st.Completed); n > 0 {
 		from := n - 5
 		if from < 0 {

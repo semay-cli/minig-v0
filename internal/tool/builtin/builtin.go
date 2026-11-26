@@ -119,14 +119,14 @@ type listDirTool struct {
 func (t *listDirTool) Name() string   { return "list_dir" }
 func (t *listDirTool) ReadOnly() bool { return true }
 func (t *listDirTool) Description() string {
-	return "List files and subdirectories in a workspace directory."
+	return "List files and subdirectories in the working directory the agent was called from."
 }
 
 func (t *listDirTool) Parameters() json.RawMessage {
 	return json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative directory path (default '.')"},
+			"path": {"type": "string", "description": "Path relative to the working directory (default '.')"},
 			"depth": {"type": "integer", "description": "Directory traversal depth (default 3, max 4)"},
 			"limit": {"type": "integer", "description": "Maximum entries to return (default 80, max 200)"}
 		}
@@ -211,7 +211,7 @@ func (t *readRangeTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative file path"},
+			"path": {"type": "string", "description": "File path relative to the working directory"},
 			"start_line": {"type": "integer", "description": "1-based starting line number (default 1)"},
 			"max_lines": {"type": "integer", "description": "Maximum lines to read (default 80, max 200)"}
 		}
@@ -243,57 +243,285 @@ func (t *readRangeTool) Execute(ctx context.Context, rawArgs json.RawMessage) (s
 		args.MaxLines = maxReadLines
 	}
 
-	if del := EditorDelegateFrom(ctx); del != nil && del.SupportsRead() {
-		content, err := del.ReadTextFile(ctx, args.Path, args.StartLine, args.MaxLines)
+	paths := t.readCandidates(args.Path)
+	if len(paths) == 0 {
+		return t.listNameMatches(args.Path)
+	}
+	var lastErr error
+	blank := ""
+	for _, path := range paths {
+		if del := EditorDelegateFrom(ctx); del != nil && del.SupportsRead() {
+			content, err := readViaIDE(ctx, del, path, args.StartLine, args.MaxLines)
+			if err == nil && strings.TrimSpace(content) != "" {
+				return fmt.Sprintf("%s (via IDE):\n%s", path, content), nil
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+		out, err := t.readFromDisk(path, args.StartLine, args.MaxLines)
+		if err == nil {
+			return out, nil
+		}
+		if errors.Is(err, errBlankFile) {
+			blank = path
+			continue
+		}
+		lastErr = err
+	}
+	if blank != "" && lastErr == nil {
+		return fmt.Sprintf("%s (empty file)", blank), nil
+	}
+	if lastErr == nil {
+		lastErr = errors.New("not found")
+	}
+	return "", fmt.Errorf("%q was not found in the working directory %s: %w", args.Path, t.ws.Root(), lastErr)
+}
+
+var errBlankFile = errors.New("file is empty")
+
+// readViaIDE reads a file through the editor. An empty window is retried
+// without a line offset, because some editors return an empty buffer when
+// line is set even though the file has text.
+func readViaIDE(ctx context.Context, del EditorDelegate, path string, start, limit int) (string, error) {
+	content, err := del.ReadTextFile(ctx, path, start, limit)
+	if err == nil && strings.TrimSpace(content) != "" {
+		return content, nil
+	}
+	if start == 0 && limit == 0 {
+		return content, err
+	}
+	full, ferr := del.ReadTextFile(ctx, path, 0, 0)
+	if ferr != nil {
 		if err != nil {
 			return "", err
 		}
-		if strings.TrimSpace(content) == "" {
-			return fmt.Sprintf("%s (empty file)", args.Path), nil
-		}
-		return fmt.Sprintf("%s (via IDE):\n%s", args.Path, content), nil
+		return content, nil
 	}
+	if strings.TrimSpace(full) == "" {
+		return full, nil
+	}
+	sliced, _, _ := textutil.SliceLines(full, start, limit)
+	if strings.TrimSpace(sliced) == "" {
+		return full, nil
+	}
+	return sliced, nil
+}
 
-	resolved, err := t.ws.ResolveExisting(args.Path)
+// readCandidates prefers the one file that actually has text. An empty
+// Todo.md must not hide another Todo.md that contains the milestones.
+// Several non-empty matches return no candidates; the caller lists them.
+func (t *readRangeTool) readCandidates(path string) []string {
+	path = strings.TrimSpace(strings.TrimPrefix(path, "./"))
+	seen := map[string]bool{}
+	var ordered []string
+	add := func(rel string) {
+		rel = filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rel), "./"))
+		if rel == "" || seen[rel] {
+			return
+		}
+		seen[rel] = true
+		ordered = append(ordered, rel)
+	}
+	add(path)
+	if name, ok := bareFileName(path); ok {
+		for _, match := range findNamedFiles(t.ws.Root(), name) {
+			rel, err := filepath.Rel(t.ws.Root(), match)
+			if err != nil {
+				continue
+			}
+			add(rel)
+		}
+	}
+	var text, blank, missing []string
+	for _, rel := range ordered {
+		body, err := t.rawText(rel)
+		switch {
+		case err != nil:
+			missing = append(missing, rel)
+		case strings.TrimSpace(body) == "":
+			blank = append(blank, rel)
+		default:
+			text = append(text, rel)
+		}
+	}
+	switch len(text) {
+	case 1:
+		return text
+	case 0:
+		if len(blank) > 0 {
+			return blank[:1]
+		}
+		if len(missing) > 0 {
+			return missing[:1]
+		}
+		return []string{path}
+	default:
+		return nil
+	}
+}
+
+func (t *readRangeTool) listNameMatches(path string) (string, error) {
+	name, _ := bareFileName(path)
+	var buf strings.Builder
+	fmt.Fprintf(&buf, "%q matches more than one file in %s. Read one of these paths:\n", path, t.ws.Root())
+	for _, match := range findNamedFiles(t.ws.Root(), name) {
+		rel, err := filepath.Rel(t.ws.Root(), match)
+		if err != nil {
+			continue
+		}
+		rel = filepath.ToSlash(rel)
+		body, err := t.rawText(rel)
+		if err != nil || strings.TrimSpace(body) == "" {
+			continue
+		}
+		fmt.Fprintf(&buf, "- %s\n", rel)
+	}
+	return strings.TrimRight(buf.String(), "\n"), nil
+}
+
+func (t *readRangeTool) rawText(path string) (string, error) {
+	resolved, err := t.ws.ResolveExisting(path)
 	if err != nil {
 		return "", err
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("stat %q: %w", args.Path, err)
+		return "", err
 	}
 	if info.IsDir() {
-		return "", fmt.Errorf("%q is a directory; use list_dir instead", args.Path)
+		return "", fmt.Errorf("%q is a directory", path)
+	}
+	raw, err := os.ReadFile(resolved)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// ProjectText reads a project file from disk. A same-named file that has text
+// is chosen over an empty file. The editor buffer is not consulted.
+func ProjectText(root, request string) (rel, content string, err error) {
+	ws, err := safety.NewWorkspace(root)
+	if err != nil {
+		return "", "", err
+	}
+	t := &readRangeTool{ws: ws}
+	paths := t.readCandidates(request)
+	if len(paths) == 0 {
+		listed, _ := t.listNameMatches(request)
+		return "", "", errors.New(listed)
+	}
+	blank := ""
+	var last error
+	for _, path := range paths {
+		body, err := t.rawText(path)
+		if err == nil && strings.TrimSpace(body) != "" {
+			return path, body, nil
+		}
+		if err == nil {
+			blank = path
+			continue
+		}
+		last = err
+	}
+	if blank != "" {
+		return blank, "", nil
+	}
+	if last == nil {
+		last = fmt.Errorf("%q was not found in %s", request, ws.Root())
+	}
+	return "", "", last
+}
+
+func (t *readRangeTool) readFromDisk(path string, startLine, maxLines int) (string, error) {
+	resolved, err := t.ws.ResolveExisting(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("stat %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return "", fmt.Errorf("%q is a directory; use list_dir instead", path)
 	}
 	if info.Size() > maxInspectFileBytes {
 		return "", fmt.Errorf("file %q is %d bytes (limit %d); use search_text to locate relevant lines",
-			args.Path, info.Size(), maxInspectFileBytes)
+			path, info.Size(), maxInspectFileBytes)
 	}
 
 	raw, err := os.ReadFile(resolved)
 	if err != nil {
-		return "", fmt.Errorf("read %q: %w", args.Path, err)
+		return "", fmt.Errorf("read %q: %w", path, err)
 	}
 	if bytes.IndexByte(raw, 0) != -1 {
-		return "", fmt.Errorf("file %q appears to be binary", args.Path)
+		return "", fmt.Errorf("file %q appears to be binary", path)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return "", errBlankFile
 	}
 
-	sliced, totalLines, truncated := textutil.SliceLines(string(raw), args.StartLine, args.MaxLines)
+	sliced, totalLines, truncated := textutil.SliceLines(string(raw), startLine, maxLines)
 	if totalLines == 0 {
-		return fmt.Sprintf("%s (empty file)", args.Path), nil
+		return fmt.Sprintf("%s (empty file)", path), nil
 	}
 	if sliced == "" {
-		return fmt.Sprintf("%s: start_line %d exceeds total lines (%d)", args.Path, args.StartLine, totalLines), nil
+		return fmt.Sprintf("%s: start_line %d exceeds total lines (%d)", path, startLine, totalLines), nil
 	}
 
 	lineCount := strings.Count(sliced, "\n") + 1
-	endLine := args.StartLine + lineCount - 1
-	header := fmt.Sprintf("%s (lines %d-%d of %d", args.Path, args.StartLine, endLine, totalLines)
+	endLine := startLine + lineCount - 1
+	header := fmt.Sprintf("%s (lines %d-%d of %d", path, startLine, endLine, totalLines)
 	if truncated {
 		header += ", more available"
 	}
 	header += "):\n"
-	return header + numberLines(sliced, args.StartLine), nil
+	return header + numberLines(sliced, startLine), nil
+}
+
+func bareFileName(path string) (string, bool) {
+	path = strings.TrimSpace(path)
+	path = strings.TrimPrefix(path, "./")
+	if path == "" || filepath.IsAbs(path) {
+		return "", false
+	}
+	path = filepath.Clean(path)
+	if path == "." || strings.Contains(path, string(filepath.Separator)) {
+		return "", false
+	}
+	return path, true
+}
+
+func findNamedFiles(root, name string) []string {
+	var hits []string
+	visited := 0
+	_ = filepath.WalkDir(root, func(candidate string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		visited++
+		if visited > 8000 {
+			return fs.SkipAll
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "node_modules", "vendor", "dist", ".minig":
+				if candidate != root {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if strings.EqualFold(d.Name(), name) {
+			hits = append(hits, candidate)
+			if len(hits) >= 8 {
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	return hits
 }
 
 func numberLines(sliced string, start int) string {
@@ -326,7 +554,7 @@ func (t *searchTextTool) Parameters() json.RawMessage {
 		"required": ["query"],
 		"properties": {
 			"query": {"type": "string", "description": "Substring to search for"},
-			"path": {"type": "string", "description": "Optional workspace-relative file or directory scope (default '.')"},
+			"path": {"type": "string", "description": "Optional path relative to the working directory (default '.')"},
 			"max_hits": {"type": "integer", "description": "Maximum matching lines to return (default 25, max 50)"}
 		}
 	}`)
@@ -443,7 +671,7 @@ func (t *writeFileTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path", "content"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative target file path"},
+			"path": {"type": "string", "description": "File path relative to the working directory"},
 			"content": {"type": "string", "description": "Complete text content to write"}
 		}
 	}`)
@@ -507,7 +735,7 @@ func (t *editFileTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path", "old_text", "new_text"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative target file path"},
+			"path": {"type": "string", "description": "File path relative to the working directory"},
 			"old_text": {"type": "string", "description": "Exact existing text snippet to replace (must match once)"},
 			"new_text": {"type": "string", "description": "Replacement text"}
 		}
@@ -622,7 +850,7 @@ func (t *fileInfoTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative file or directory path"}
+			"path": {"type": "string", "description": "File or directory path relative to the working directory"}
 		}
 	}`)
 }
@@ -692,7 +920,7 @@ func (t *appendFileTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path", "content"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative target file path"},
+			"path": {"type": "string", "description": "File path relative to the working directory"},
 			"content": {"type": "string", "description": "Text content to append"}
 		}
 	}`)
@@ -757,7 +985,7 @@ func (t *deleteFileTool) Parameters() json.RawMessage {
 		"type": "object",
 		"required": ["path"],
 		"properties": {
-			"path": {"type": "string", "description": "Workspace-relative file path to delete"}
+			"path": {"type": "string", "description": "File path relative to the working directory"}
 		}
 	}`)
 }

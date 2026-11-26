@@ -213,8 +213,11 @@ func TestHeadlessServeStructuredRun(t *testing.T) {
 }
 
 func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
-	workspace := t.TempDir()
+	project := t.TempDir()
+	launch := t.TempDir()
 	var chatCalls atomic.Int32
+	var promptMu sync.Mutex
+	var prompts []string
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/health":
@@ -223,6 +226,10 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"input_tokens":30}`))
 		case "/v1/chat/completions":
+			body, _ := io.ReadAll(r.Body)
+			promptMu.Lock()
+			prompts = append(prompts, string(body))
+			promptMu.Unlock()
 			n := chatCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			switch n {
@@ -245,7 +252,7 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- runIO(ctx, []string{"acp", "--url", llm.URL, "--workspace", workspace}, stdinR, stdoutW, io.Discard)
+		done <- runIO(ctx, []string{"acp", "--url", llm.URL, "--workspace", launch}, stdinR, stdoutW, io.Discard)
 	}()
 
 	peer := newLinePeer(stdoutR, stdinW)
@@ -269,7 +276,7 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 	if !strings.Contains(string(initRes), "minig") {
 		t.Fatalf("initialize result: %s", initRes)
 	}
-	newRes := peer.call(t, 2, "session/new", map[string]any{"cwd": workspace, "mcpServers": []any{}})
+	newRes := peer.call(t, 2, "session/new", map[string]any{"cwd": project, "mcpServers": []any{}})
 	var created struct {
 		SessionID string `json:"sessionId"`
 	}
@@ -293,6 +300,22 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 	}
 	if !strings.Contains(blob, "available_commands_update") || !strings.Contains(blob, "\"tools\"") {
 		t.Fatalf("slash commands were not advertised: %s", blob)
+	}
+	promptMu.Lock()
+	got := append([]string(nil), prompts...)
+	promptMu.Unlock()
+	if len(got) == 0 || !strings.Contains(got[0], "Working directory: "+project) {
+		t.Fatalf("planner context missing IDE working directory %s: %s", project, strings.Join(got, "\n"))
+	}
+	if strings.Contains(got[0], "Read main.go") || strings.Contains(got[0], launch) {
+		t.Fatalf("planner context used main.go or the launch directory: %s", got[0])
+	}
+	root, err := filepath.EvalSymlinks(project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath := peer.readPath(); gotPath != filepath.Join(root, "hello.txt") {
+		t.Fatalf("fs/read_text_file path = %q, want absolute path under %s", gotPath, root)
 	}
 }
 
@@ -361,14 +384,15 @@ func TestMCPExposesBuiltinTools(t *testing.T) {
 }
 
 type linePeer struct {
-	r       io.ReadCloser
-	w       io.Writer
-	writeMu sync.Mutex
-	mu      sync.Mutex
-	pending map[string]chan json.RawMessage
-	notes   [][]byte
-	readN   int
-	done    chan struct{}
+	r         io.ReadCloser
+	w         io.Writer
+	writeMu   sync.Mutex
+	mu        sync.Mutex
+	pending   map[string]chan json.RawMessage
+	notes     [][]byte
+	readN     int
+	readPaths []string
+	done      chan struct{}
 }
 
 func newLinePeer(r io.Reader, w io.Writer) *linePeer {
@@ -393,8 +417,13 @@ func newLinePeer(r io.Reader, w io.Writer) *linePeer {
 				continue
 			}
 			if msg.Method == "fs/read_text_file" {
+				var params struct {
+					Path string `json:"path"`
+				}
+				_ = json.Unmarshal(msg.Params, &params)
 				p.mu.Lock()
 				p.readN++
+				p.readPaths = append(p.readPaths, params.Path)
 				p.mu.Unlock()
 				p.reply(msg.ID, map[string]string{"content": "hello from workspace\n"})
 				continue
@@ -460,6 +489,15 @@ func (p *linePeer) reads() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.readN
+}
+
+func (p *linePeer) readPath() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.readPaths) == 0 {
+		return ""
+	}
+	return p.readPaths[0]
 }
 
 func (p *linePeer) updates() [][]byte {

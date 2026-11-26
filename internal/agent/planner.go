@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
@@ -112,9 +111,19 @@ func compactRequest(root, goal string) string {
 	return buf.String()
 }
 
+// workspaceContext names the directory the agent was called from.
+// File and shell paths in later tool calls are relative to that directory.
+func workspaceContext(root string) string {
+	root = strings.TrimSpace(root)
+	if root == "" {
+		return "Working directory: unset\n"
+	}
+	return "Working directory: " + root + "\nThis is the directory the agent was called from. File and shell paths are relative to it.\n"
+}
+
 func workspaceFacts(root string) string {
 	if strings.TrimSpace(root) == "" {
-		return "Workspace: unset\n"
+		return workspaceContext(root)
 	}
 	mark := func(rel string) string {
 		if fileExists(root, rel) {
@@ -122,8 +131,8 @@ func workspaceFacts(root string) string {
 		}
 		return "no"
 	}
-	return fmt.Sprintf("Workspace: spec/doc.json=%s package.json=%s src/App.tsx=%s .minig/state.json=%s\n",
-		mark("spec/doc.json"), mark("package.json"), mark("src/App.tsx"), mark(filepath.Join(".minig", "state.json")))
+	return workspaceContext(root) + fmt.Sprintf("Workspace: spec/doc.json=%s package.json=%s src/App.tsx=%s\n",
+		mark("spec/doc.json"), mark("package.json"), mark("src/App.tsx"))
 }
 
 // decompose asks the LLM for the next few atomic tasks, not the whole project.
@@ -143,16 +152,18 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 	availableTools := planningToolNames(e.tools.Names())
 	sysPrompt := fmt.Sprintf(
 		"Plan only the next %d actions. Each action is one tool call. Do not do the work.\n"+
-			"Return JSON only: {\"more\":false,\"tasks\":[{\"id\":\"t1\",\"goal\":\"Read main.go\",\"done_when\":\"the lines are known\",\"depends_on\":[],\"tools\":[\"read_range\"]}]}\n"+
+			"The user message states the working directory. That is the directory the agent was called from. Paths are relative to it.\n"+
+			"Return JSON only: {\"more\":false,\"tasks\":[{\"id\":\"t1\",\"goal\":\"List the working directory\",\"done_when\":\"the top-level names are known\",\"depends_on\":[],\"tools\":[\"list_dir\"]}]}\n"+
 			"Set more to true only when another action remains. If nothing remains, return {\"more\":false,\"tasks\":[]}.\n"+
 			"Do not plan list_available_tools, get_tool_schema, think, plan, or generate_ui.\n"+
-			"Fetch a URL with web_fetch. Read a file with read_range.\n"+
+			"Fetch a URL with web_fetch. Read a file with read_range. Name a file only when the goal or a directory listing names it.\n"+
+			"Do not read .minig/state.json. It is an internal record of an earlier run, not the user's milestone list.\n"+
 			"A long product request is still one read, one edit, or one command. Do not scaffold a project from a template.\n"+
 			"Tool names: %s",
 		limit,
 		e.plannerToolList(availableTools),
 	)
-	user := e.runtimeHeader(ledger) + "\nGoal: " + clip(userGoal, 500)
+	user := e.runtimeHeader(ledger) + "\n" + workspaceContext(e.cfg.WorkspaceRoot) + "Goal: " + clip(userGoal, 500)
 	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
 		user += "\nNext unfinished item: " + action
 	}

@@ -116,7 +116,8 @@ type authorRun struct {
 	plan     *agentPlan
 	results  []TaskResult
 	n        int
-	mu       sync.Mutex // guards n and results during parallel repairs
+	mu       sync.Mutex      // guards n and results during parallel repairs
+	focus    map[string]bool // milestones the request named; empty = all
 }
 
 func (r *authorRun) budgetLeft() bool {
@@ -126,11 +127,17 @@ func (r *authorRun) budgetLeft() bool {
 
 func (r *authorRun) save() { _ = saveAgentPlan(r.root, r.plan) }
 
-func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal string) (RunResult, error) {
+func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal string, focus []string) (RunResult, error) {
 	r := &authorRun{e: e, ledger: ledger, goal: goal, root: e.cfg.WorkspaceRoot}
+	if len(focus) > 0 {
+		r.focus = map[string]bool{}
+		for _, id := range focus {
+			r.focus[id] = true
+		}
+	}
 	unlock, err := lockWorkspace(r.root)
 	if err != nil {
-		return RunResult{Status: "incomplete", Answer: err.Error()}, nil
+		return RunResult{Status: "incomplete", Answer: err.Error()}, fmt.Errorf("%w: %v", errWorkspaceBusy, err)
 	}
 	defer unlock()
 
@@ -167,8 +174,14 @@ func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal stri
 			return r.finish(ctx, false, "the model did not return a usable project plan"), nil
 		}
 	}
+	if plan.Goal == "" {
+		plan.Goal = goal
+	}
 	r.plan = plan
 	r.save()
+	if r.focus != nil {
+		return r.runFocused(ctx)
+	}
 
 	stopped := ""
 	for i := range r.plan.Milestones {
@@ -228,6 +241,85 @@ func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal stri
 	return r.finish(ctx, finished, stopped), nil
 }
 
+// runFocused reruns only the milestones the request named. Failed steps get
+// fresh attempts and the milestone's gate runs again. When the last milestone
+// is named and every milestone has run, the release checks run as well, since
+// that milestone is the whole-project verification.
+func (r *authorRun) runFocused(ctx context.Context) (RunResult, error) {
+	var open []string
+	last := r.plan.Milestones[len(r.plan.Milestones)-1]
+	for i := range r.plan.Milestones {
+		m := &r.plan.Milestones[i]
+		if !r.focus[m.ID] {
+			continue
+		}
+		if m.ID == last.ID && r.othersSettled(m.ID) {
+			// The last milestone is the whole-project verification: the
+			// release below runs it with the unscoped gate, which can repair
+			// any file, instead of a gate scoped to this milestone's files.
+			for j := range m.Steps {
+				if m.Steps[j].Type == "command" && isCheckCommand(m.Steps[j].Command) {
+					m.Steps[j].Status, m.Steps[j].Note = "skipped", "checked by the release"
+				}
+			}
+			if m.Status != "done" {
+				m.Status = "attention"
+			}
+			continue
+		}
+		if !r.budgetLeft() {
+			open = append(open, m.ID)
+			continue
+		}
+		for j := range m.Steps {
+			if st := m.Steps[j].Status; st == "attention" || st == "failed" {
+				m.Steps[j].Status, m.Steps[j].Attempts = "pending", 0
+			}
+		}
+		m.Status = "active"
+		r.save()
+		ok, err := r.runMilestone(ctx, m)
+		r.save()
+		if err != nil {
+			return RunResult{}, err
+		}
+		if !ok {
+			open = append(open, m.ID+" "+m.Title)
+		}
+	}
+	stopped := ""
+	if len(open) > 0 {
+		stopped = "still open: " + strings.Join(open, ", ")
+	}
+	finished := stopped == ""
+	if r.focus[last.ID] && r.plan.settled() && r.budgetLeft() {
+		ok, why := r.release(ctx)
+		if ok {
+			for i := range r.plan.Milestones {
+				if r.plan.Milestones[i].Status == "attention" {
+					r.plan.Milestones[i].Status = "done"
+					r.plan.Milestones[i].Note = "verified by the final typecheck and build"
+				}
+			}
+			finished, stopped = true, ""
+		} else {
+			finished, stopped = false, strings.Trim(stopped+"; "+why, "; ")
+		}
+	}
+	r.save()
+	return r.finish(ctx, finished, stopped), nil
+}
+
+// othersSettled is true when every milestone except id has run.
+func (r *authorRun) othersSettled(id string) bool {
+	for _, m := range r.plan.Milestones {
+		if m.ID != id && m.Status != "done" && m.Status != "attention" {
+			return false
+		}
+	}
+	return true
+}
+
 // architect asks the model for the milestone plan, then once more if it left
 // services out.
 func (r *authorRun) architect(ctx context.Context, base string) (*agentPlan, error) {
@@ -259,7 +351,7 @@ func (r *authorRun) architect(ctx context.Context, base string) (*agentPlan, err
 			// steps of every milestone when it starts.
 			ms = r.coverServices(ms, missing)
 		}
-		plan = &agentPlan{GoalHash: checkpoint.Hash(r.goal), APIBase: base, Notes: notes, Milestones: ms}
+		plan = &agentPlan{GoalHash: checkpoint.Hash(r.goal), Goal: r.goal, APIBase: base, Notes: notes, Milestones: ms}
 	}
 	if plan != nil {
 		r.e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("model plan: %d milestones", len(plan.Milestones)), TaskTotal: len(plan.Milestones), Stats: r.ledger.Stats()})
@@ -405,7 +497,10 @@ func (r *authorRun) runSteps(ctx context.Context, m *milestone) bool {
 			continue
 		}
 		if norm, keep := normalizeStep(st); keep {
-			norm.ID, norm.Attempts, norm.Note = st.ID, st.Attempts, st.Note
+			norm.ID, norm.Attempts = st.ID, st.Attempts
+			if norm.Status != "skipped" {
+				norm.Note = st.Note
+			}
 			if norm.Status == "" {
 				norm.Status = st.Status
 			}
@@ -2009,9 +2104,12 @@ func (r *authorRun) finish(ctx context.Context, finished bool, stopped string) R
 	}
 	r.e.saveCheckpoint(r.goal, r.results, !finished, v)
 	var buf strings.Builder
-	if finished {
+	switch {
+	case finished && r.plan != nil && !r.plan.done():
+		buf.WriteString("The requested milestones are done and pass their typecheck.\n")
+	case finished:
 		buf.WriteString("The app is planned, written, and verified by the local model: every milestone is done, tsc and npm run build pass, and the preview returned HTTP 200.\n")
-	} else {
+	default:
 		buf.WriteString("Not finished yet: " + stopped + "\nRun the same goal again to continue from .minig/plan.json.\n")
 	}
 	if r.plan != nil {

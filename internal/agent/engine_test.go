@@ -112,6 +112,13 @@ func TestEngineMicroTaskDecompositionAndContextIsolation(t *testing.T) {
 	if len(mock.Requests[0].Tools) != 0 {
 		t.Errorf("planner should receive 0 tool schemas, got %d", len(mock.Requests[0].Tools))
 	}
+	planText := mock.Requests[0].Messages[0].Content + "\n" + mock.Requests[0].Messages[1].Content
+	if strings.Contains(planText, "main.go") {
+		t.Errorf("planner prompt still names main.go: %s", planText)
+	}
+	if !strings.Contains(mock.Requests[0].Messages[1].Content, "Working directory: "+cfg.WorkspaceRoot) {
+		t.Errorf("planner prompt missing working directory: %s", mock.Requests[0].Messages[1].Content)
+	}
 	// Each micro-task receives only the one tool the planner assigned.
 	t1Names := specNames(mock.Requests[1].Tools)
 	if len(t1Names) != 1 || !t1Names["list_dir"] {
@@ -127,6 +134,9 @@ func TestEngineMicroTaskDecompositionAndContextIsolation(t *testing.T) {
 	}
 	if !strings.Contains(t2Req.Messages[1].Content, "Found version.txt in workspace root.") {
 		t.Errorf("t2 prompt missing t1 compacted output: %s", t2Req.Messages[1].Content)
+	}
+	if !strings.Contains(t2Req.Messages[1].Content, "Working directory: "+cfg.WorkspaceRoot) {
+		t.Errorf("worker prompt missing working directory: %s", t2Req.Messages[1].Content)
 	}
 	if len(events) == 0 {
 		t.Error("expected observer to receive lifecycle events")
@@ -500,6 +510,7 @@ func TestBuildGoalIsPlannedAndWrittenByTheModel(t *testing.T) {
 	cfg.AllowWrite = true
 	cfg.MaxMicroTasks = 12
 	cfg.TotalRunTokens = 500000
+	cfg.MaxAuthorPasses = 1
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
