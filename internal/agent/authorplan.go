@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -17,6 +18,8 @@ type agentPlan struct {
 	APIBase    string      `json:"api_base"`
 	Notes      string      `json:"notes"`
 	Milestones []milestone `json:"milestones"`
+	// Repairs counts typecheck repairs per file across runs.
+	Repairs map[string]int `json:"repairs,omitempty"`
 }
 
 type milestone struct {
@@ -117,6 +120,8 @@ func mark(status string) string {
 		return "!"
 	case "active":
 		return "~"
+	case "skipped":
+		return "-"
 	default:
 		return " "
 	}
@@ -132,6 +137,16 @@ func (s agentStep) label() string {
 func (p *agentPlan) done() bool {
 	for _, m := range p.Milestones {
 		if m.Status != "done" {
+			return false
+		}
+	}
+	return true
+}
+
+// settled is true when every milestone ran: done or left for the final gate.
+func (p *agentPlan) settled() bool {
+	for _, m := range p.Milestones {
+		if m.Status != "done" && m.Status != "attention" {
 			return false
 		}
 	}
@@ -262,10 +277,53 @@ func parseSteps(raw, prefix string) ([]agentStep, *bool, bool) {
 		default:
 			continue
 		}
-		st.ID = fmt.Sprintf("%s.s%d", prefix, len(out)+1)
-		out = append(out, st)
+		norm, keep := normalizeStep(st)
+		if !keep {
+			continue
+		}
+		norm.ID = fmt.Sprintf("%s.s%d", prefix, len(out)+1)
+		out = append(out, norm)
 	}
 	return out, r.Complete, true
+}
+
+var (
+	shadcnAdd     = regexp.MustCompile(`^npx\s+(?:--yes\s+)?shadcn(?:-ui)?(?:@\S+)?\s+add\s+(.+)$`)
+	shadcnInit    = regexp.MustCompile(`^npx\s+(?:--yes\s+)?shadcn(?:-ui)?(?:@\S+)?\s+init\b`)
+	repoShorthand = regexp.MustCompile(`^npm\s+(?:install|i|add)\s+(?:-\S+\s+)*[a-z0-9-]+/[a-z0-9._-]+\s*$`)
+)
+
+// normalizeStep turns steps that cannot work here into ones that can, keeping
+// the model's intent: shadcn's CLI needs an import alias and a terminal, so an
+// "add" becomes a hand-written component file; init and the bare "shadcn/ui"
+// package (read by npm as a GitHub repo) are dropped.
+func normalizeStep(st agentStep) (agentStep, bool) {
+	if st.Type != "command" {
+		return st, true
+	}
+	cmd := strings.TrimSpace(st.Command)
+	if shadcnInit.MatchString(cmd) || (repoShorthand.MatchString(cmd) && strings.Contains(cmd, "shadcn")) {
+		return st, false
+	}
+	if m := shadcnAdd.FindStringSubmatch(cmd); m != nil {
+		var names []string
+		for _, f := range strings.Fields(m[1]) {
+			if !strings.HasPrefix(f, "-") {
+				names = append(names, f)
+			}
+		}
+		if len(names) == 1 {
+			name := names[0]
+			return agentStep{
+				Type:    "file",
+				Path:    "src/components/ui/" + name + ".tsx",
+				Purpose: "shadcn/ui-style " + name + " component written by hand: same exports and props as the shadcn " + name + " (named exports, cva variants where shadcn uses them), Tailwind v4 classes, accessible, React 19 (ref as a prop, no forwardRef). Import cn with: import { cn } from \"../../lib/utils\". Do not import from @/.",
+				Deps:    []string{"src/lib/utils.ts"},
+				Status:  "pending",
+			}, true
+		}
+	}
+	return st, true
 }
 
 // cleanRelPath keeps a step inside the project.

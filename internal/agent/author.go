@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
 	"github.com/semay-cli/minig-v0/internal/checkpoint"
@@ -18,13 +19,15 @@ import (
 )
 
 const (
-	maxAuthorOutputTokens  = 6144
-	maxPlanJSONTokens      = 3072
-	maxStepAttempts        = 3
-	repairRoundsPerGate    = 2
-	maxRepairFilesPerRound = 4
-	maxStepsPerMilestone   = 16
-	maxReviewSteps         = 4
+	maxAuthorOutputTokens    = 6144
+	maxPlanJSONTokens        = 3072
+	maxStepAttempts          = 3
+	repairRoundsPerGate      = 3
+	finalRepairRounds        = 8
+	finalRepairFilesPerRound = 16
+	maxRepairFilesPerRound   = 8
+	maxStepsPerMilestone     = 16
+	maxReviewSteps           = 4
 )
 
 const architectSystemPrompt = `You are the lead architect. A small local coding model will build the project one step at a time: one shell command or one whole file per step.
@@ -37,27 +40,38 @@ Rules:
 - Include milestones for the design system and shared components, the app shell, auth (only if the API documents it), the dashboard, routing, README, and final verification.
 - Use only API services and endpoints from the inventory. Never invent backend features.`
 
+// envFacts is machine and ecosystem knowledge a small model cannot know. It
+// goes into every prompt that plans or repairs commands.
+const envFacts = `Environment facts (true for this machine):
+- The project root already holds spec/, .minig/ and TODO.md, so create-vite cannot scaffold into ".". Scaffold into a temporary folder and copy: npm create vite@latest .scaffold -- --template react-ts --no-interactive && cp -r .scaffold/. . && rm -rf .scaffold && npm install
+- Commands get no terminal. Interactive CLIs (shadcn init, prompts without -y) are cancelled. Write shadcn-style components by hand under src/components/ui.
+- Tailwind CSS is v4: npm install tailwindcss @tailwindcss/vite, add the plugin to vite.config.ts, and put @import "tailwindcss"; in src/index.css. There is no tailwind.config.js, no postcss setup, and no "npx tailwindcss init".
+- Install several packages in one npm install command. Current package names: @tanstack/react-query (not react-query), react-router-dom, react-hook-form, @hookform/resolvers, zod, axios, lucide-react, recharts, clsx, tailwind-merge, class-variance-authority. React is 19.
+- The create-vite template has tsconfig.app.json with strict, verbatimModuleSyntax, erasableSyntaxOnly, noUnusedLocals; TypeScript is checked with: npx tsc -p tsconfig.app.json --noEmit
+- If a wrong package was installed (for example react-query), remove it with npm uninstall before installing the right one. Never use --force or --legacy-peer-deps to hide a conflict.
+- Never create or edit source files with shell commands (echo, cat, printf, tee, sed, heredocs). Every file is written by a "file" step, which writes the whole file.
+- Scaffold once. When package.json exists the project is scaffolded; never run create-vite again, it would overwrite your files.
+- vite.config.ts, index.html, tsconfig*.json and package.json live in the project root, not in src/.`
+
 const expandSystemPrompt = `Break one milestone into concrete steps for a coding model that writes one whole file per step.
 Return JSON only:
 {"steps":[{"type":"command","command":"npm install zod","purpose":"why"},{"type":"file","path":"src/features/users/api.ts","purpose":"what the file must export and do, precisely","deps":["src/lib/api-client.ts"]}]}
 Rules:
+- Cover the whole milestone goal: every package to install, every config file, and every source file it needs. A milestone usually needs 6 to 16 steps; one step is almost never enough.
 - At most 16 steps, in order. Commands run with sh in the project root, non-interactive, up to 5 minutes each. No dev servers.
 - A file purpose names every export (functions, components, types, hooks) and the behaviour. Pages default-export their component.
 - deps lists the project files this file imports. Only use files that exist already or are created by an earlier step.
 - Follow the architecture notes. Use only the API operations given. Never invent endpoints or fields.
 - Do not repeat a step for a file that already exists unless the milestone requires changing it.
-Environment facts (true for this machine):
-- The project root already holds spec/, .minig/ and TODO.md, so create-vite cannot scaffold into ".". Scaffold into a temporary folder and copy: npm create vite@latest .scaffold -- --template react-ts --no-interactive && cp -r .scaffold/. . && rm -rf .scaffold && npm install
-- Commands get no terminal. Interactive CLIs (shadcn init, prompts without -y) are cancelled. Write shadcn-style components by hand under src/components/ui.
-- Tailwind CSS is v4: npm install tailwindcss @tailwindcss/vite, add the plugin to vite.config.ts, and put @import "tailwindcss"; in src/index.css. There is no tailwind.config.js, no postcss setup, and no "npx tailwindcss init".
-- Install several packages in one npm install command. Current package names: @tanstack/react-query (not react-query), react-router-dom, react-hook-form, @hookform/resolvers, zod, axios, lucide-react, recharts, clsx, tailwind-merge, class-variance-authority. React is 19.
-- The create-vite template has tsconfig.app.json with strict, verbatimModuleSyntax, erasableSyntaxOnly, noUnusedLocals; TypeScript is checked with: npx tsc -p tsconfig.app.json --noEmit`
+` + envFacts
 
-const fixCommandSystemPrompt = `A shell command in a project build failed. Return JSON only: {"command":"the corrected command"} that achieves the same purpose, or {"command":""} when the purpose is already met or cannot be met. Commands run with sh in the project root without a terminal.`
+const fixCommandSystemPrompt = `A shell command in a project build failed. Return JSON only: {"command":"the corrected command"} that achieves the same purpose, or {"command":""} when the purpose is already met or cannot be met. Commands run with sh in the project root without a terminal.
+` + envFacts
 
 const reviewSystemPrompt = `You review one finished milestone of a project you planned.
 Return JSON only: {"complete":true} when the milestone goal is fully met, or {"complete":false,"steps":[...]} with at most 4 more steps in the same step format ({"type":"file","path","purpose","deps"} or {"type":"command","command","purpose"}).
-Judge from the goal, the services' operations, and the files and exports listed. Do not add steps for work that belongs to a later milestone.`
+Judge from the goal, the services' operations, the installed packages, and the files and exports listed. Steps marked attention failed; replace them with steps that work. Do not add steps for work that belongs to a later milestone.
+` + envFacts
 
 const authorSystemPrompt = `You write one complete source file for a React 19 + Vite + TypeScript app.
 Reply with exactly one fenced code block that holds the whole file. No prose before or after.
@@ -69,7 +83,15 @@ Rules:
 - Import only names that the "Available exports" section lists for local files.
 - Tailwind CSS v4 utility classes. Dark mode uses the dark: variant. Mobile first: 320px, then sm, md, lg, xl.
 - Use only the API operations and fields given. Never invent endpoints or fields.
-- No TODO comments, no placeholder data, no alert() or confirm().`
+- No TODO comments, no placeholder data, no alert() or confirm().
+Library notes (the installed versions):
+- @tanstack/react-query v5 takes one options object: useQuery({ queryKey: ["users", params], queryFn: () => fetchUsers(params), placeholderData: keepPreviousData, enabled }); useMutation({ mutationFn: (body: UserPost) => createUser(body), onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }) }); a mutation has isPending, not isLoading. useQuery has no onSuccess option. Get the client in components with useQueryClient(). Create it with a value import: import { QueryClient } from "@tanstack/react-query"; new QueryClient({ defaultOptions: { queries: { staleTime: 30_000 } } }). QueryClient has no get/post methods.
+- axios: const res = await api.get<PaginatedResponse<User>>(url, { params }); the body is res.data. Import types inline: import axios, { type AxiosInstance, type AxiosError } from "axios".
+- verbatimModuleSyntax: a name used only as a type needs "type" (import type { Foo } or import { type Foo }); a class used with new, or a function you call, must be a value import.
+- react-router-dom v7: createBrowserRouter, RouterProvider, Outlet, Link, NavLink, Navigate, useParams, useNavigate, useLocation, useSearchParams.
+- react-hook-form + zod v4: const schema = z.object({ name: z.string().min(1, "Name is required"), active: z.boolean(), count: z.coerce.number() }); type FormValues = z.infer<typeof schema>; useForm<FormValues>({ resolver: zodResolver(schema), defaultValues }) with zodResolver from "@hookform/resolvers/zod".
+- lucide-react icons are named exports (import { Users, Plus } from "lucide-react").
+- Never declare a function or const with the same name as an import (no local useQuery wrapping @tanstack/react-query's useQuery). src/lib/query-client.ts only creates and exports queryClient.`
 
 var fencePattern = regexp.MustCompile("(?s)```[a-zA-Z0-9_.-]*\\s*\\n(.*?)\\n```")
 
@@ -85,14 +107,16 @@ func (e *Engine) wantsAuthorLoop(goal string) bool {
 }
 
 type authorRun struct {
-	e       *Engine
-	ledger  *budget.Ledger
-	goal    string
-	root    string
-	spec    *apiSpec
-	plan    *agentPlan
-	results []TaskResult
-	n       int
+	lastGate string // first errors of the last failing typecheck
+	e        *Engine
+	ledger   *budget.Ledger
+	goal     string
+	root     string
+	spec     *apiSpec
+	plan     *agentPlan
+	results  []TaskResult
+	n        int
+	mu       sync.Mutex // guards n and results during parallel repairs
 }
 
 func (r *authorRun) budgetLeft() bool {
@@ -104,6 +128,11 @@ func (r *authorRun) save() { _ = saveAgentPlan(r.root, r.plan) }
 
 func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal string) (RunResult, error) {
 	r := &authorRun{e: e, ledger: ledger, goal: goal, root: e.cfg.WorkspaceRoot}
+	unlock, err := lockWorkspace(r.root)
+	if err != nil {
+		return RunResult{Status: "incomplete", Answer: err.Error()}, nil
+	}
+	defer unlock()
 
 	if !fileExists(r.root, filepath.Join("spec", "doc.json")) {
 		res, err := e.runTask(ctx, ledger, goal, MicroTask{
@@ -144,12 +173,19 @@ func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal stri
 	stopped := ""
 	for i := range r.plan.Milestones {
 		m := &r.plan.Milestones[i]
-		if m.Status == "done" {
+		if m.Status == "done" || m.Status == "attention" {
+			// Attention milestones wait for the whole-project gate in release.
 			continue
 		}
 		if !r.budgetLeft() {
 			stopped = "run budget used; run the same goal again to continue"
 			break
+		}
+		if !m.Expanded {
+			if err := r.healShared(ctx); err != nil {
+				r.save()
+				return RunResult{}, err
+			}
 		}
 		m.Status = "active"
 		r.save()
@@ -168,13 +204,23 @@ func (e *Engine) runAuthor(ctx context.Context, ledger *budget.Ledger, goal stri
 
 	finished := false
 	if stopped == "" {
-		if r.plan.done() {
+		if r.plan.settled() {
+			// The whole-project gate is the real criterion: milestones left at
+			// "attention" by a scoped gate count once the final checks pass.
 			finished, stopped = r.release(ctx)
+			if finished {
+				for i := range r.plan.Milestones {
+					if r.plan.Milestones[i].Status == "attention" {
+						r.plan.Milestones[i].Status = "done"
+						r.plan.Milestones[i].Note = "verified by the final typecheck and build"
+					}
+				}
+			}
 		} else {
 			stopped = "milestones need attention: " + strings.Join(r.plan.open(6), ", ")
 			if r.budgetLeft() {
 				// Final gate still runs so the report says where the build stands.
-				_, _ = r.gate(ctx, "final")
+				_, _ = r.gate(ctx, "final", nil)
 			}
 		}
 	}
@@ -291,7 +337,7 @@ func (r *authorRun) runMilestone(ctx context.Context, m *milestone) (bool, error
 	if !r.runSteps(ctx, m) {
 		return false, nil
 	}
-	gateOK, err := r.gate(ctx, m.ID)
+	gateOK, err := r.gate(ctx, m.ID, r.milestoneScope(m))
 	if err != nil {
 		return false, err
 	}
@@ -307,14 +353,31 @@ func (r *authorRun) runMilestone(ctx context.Context, m *milestone) (bool, error
 			if !r.runSteps(ctx, m) {
 				return false, nil
 			}
-			if gateOK, err = r.gate(ctx, m.ID); err != nil {
+			if gateOK, err = r.gate(ctx, m.ID, r.milestoneScope(m)); err != nil {
 				return false, err
+			}
+		}
+	}
+	// After the review, the model owns the judgement: steps it left failed are
+	// superseded when every other step is done and the typecheck passes.
+	if m.Reviewed && gateOK {
+		rest := true
+		for _, s := range m.Steps {
+			if s.Status != "done" && s.Status != "attention" {
+				rest = false
+			}
+		}
+		if rest {
+			for i := range m.Steps {
+				if m.Steps[i].Status == "attention" {
+					m.Steps[i].Status = "skipped"
+				}
 			}
 		}
 	}
 	allDone := true
 	for _, s := range m.Steps {
-		if s.Status != "done" {
+		if s.Status != "done" && s.Status != "skipped" {
 			allDone = false
 		}
 	}
@@ -334,9 +397,25 @@ func (r *authorRun) runMilestone(ctx context.Context, m *milestone) (bool, error
 
 // runSteps executes pending steps; false means the run budget ran out.
 func (r *authorRun) runSteps(ctx context.Context, m *milestone) bool {
+	// Steps saved before normalisation existed get the same treatment.
+	kept := m.Steps[:0]
+	for _, st := range m.Steps {
+		if st.Status == "done" || st.Status == "skipped" {
+			kept = append(kept, st)
+			continue
+		}
+		if norm, keep := normalizeStep(st); keep {
+			norm.ID, norm.Attempts, norm.Note = st.ID, st.Attempts, st.Note
+			if norm.Status == "" {
+				norm.Status = st.Status
+			}
+			kept = append(kept, norm)
+		}
+	}
+	m.Steps = r.ensureUtilsStep(kept)
 	for i := range m.Steps {
 		s := &m.Steps[i]
-		if s.Status == "done" || s.Status == "attention" {
+		if s.Status == "done" || s.Status == "attention" || s.Status == "skipped" {
 			continue
 		}
 		if !r.budgetLeft() {
@@ -402,11 +481,42 @@ func (r *authorRun) runSteps(ctx context.Context, m *milestone) bool {
 	return true
 }
 
+// ensureUtilsStep adds src/lib/utils.ts before the first component that needs
+// cn() when neither the file nor a step for it exists.
+func (r *authorRun) ensureUtilsStep(steps []agentStep) []agentStep {
+	if fileExists(r.root, "src/lib/utils.ts") {
+		return steps
+	}
+	if _, planned := r.plan.stepFor("src/lib/utils.ts"); planned {
+		return steps
+	}
+	for i, st := range steps {
+		if st.Status != "pending" || st.Type != "file" {
+			continue
+		}
+		for _, d := range st.Deps {
+			if d == "src/lib/utils.ts" {
+				utils := agentStep{ID: st.ID + "u", Type: "file", Path: "src/lib/utils.ts", Status: "pending",
+					Purpose: "export function cn(...inputs: ClassValue[]): string that merges class names with clsx and tailwind-merge (import type { ClassValue } from \"clsx\")."}
+				return append(steps[:i:i], append([]agentStep{utils}, steps[i:]...)...)
+			}
+		}
+	}
+	return steps
+}
+
 // runCommand runs a model-planned shell step without a terminal. A command
 // that exits 0 after a prompt was cancelled did not do its job.
 func (r *authorRun) runCommand(ctx context.Context, s agentStep) (TaskResult, error) {
+	task := MicroTask{ID: s.ID, Goal: s.Purpose}
+	if isScaffold(s.Command) && fileExists(r.root, "package.json") {
+		return TaskResult{Task: task, Status: "ok", Output: "skipped: the project is already scaffolded (package.json exists); running create-vite again would overwrite files"}, nil
+	}
+	if target, ok := shellWritesFile(s.Command); ok {
+		return failedTask(task, "refused: this command writes "+target+" from the shell. Use a file step that writes the whole file."), nil
+	}
 	r.n++
-	cmd := "export CI=1; ( " + s.Command + " ) < /dev/null"
+	cmd := "export CI=1 GIT_TERMINAL_PROMPT=0 npm_config_yes=true; ( " + s.Command + " ) < /dev/null"
 	res, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: s.ID, Goal: s.Purpose + " ($ " + clip(s.Command, 80) + ")", Tools: []string{"workspace_terminal"}, ForceCommand: cmd, ForceTimeout: 300}, nil, r.n)
 	if err != nil {
 		return res, err
@@ -419,10 +529,27 @@ func (r *authorRun) runCommand(ctx context.Context, s agentStep) (TaskResult, er
 	return res, nil
 }
 
+var shellWritePattern = regexp.MustCompile(`(?:>>?|\btee\s+(?:-a\s+)?|\bsed\s+-i\S*\s+(?:'[^']*'|"[^"]*"|\S+)\s+)\s*([A-Za-z0-9_./-]+\.(?:tsx?|jsx?|css|json|html|md|cjs|mjs))`)
+
+// shellWritesFile reports a command that writes a project file through the
+// shell instead of a file step.
+func shellWritesFile(cmd string) (string, bool) {
+	m := shellWritePattern.FindStringSubmatch(cmd)
+	if m == nil || strings.HasPrefix(m[1], "/dev/") {
+		return "", false
+	}
+	return m[1], true
+}
+
+func isScaffold(cmd string) bool {
+	lower := strings.ToLower(cmd)
+	return strings.Contains(lower, "create vite") || strings.Contains(lower, "create-vite") || strings.Contains(lower, "create vite@")
+}
+
 // repairCommand asks the model to correct a failed command from its error
 // output, then runs the corrected command once.
 func (r *authorRun) repairCommand(ctx context.Context, s *agentStep, failed TaskResult) (TaskResult, error) {
-	user := fmt.Sprintf("Purpose: %s\nFailed command: %s\nError output (end):\n%s\nProject files: %s\n", s.Purpose, s.Command, tail(failed.Output, 2500), strings.Join(r.projectFiles(40), ", "))
+	user := fmt.Sprintf("Purpose: %s\nFailed command: %s\nError output (end):\n%s\nProject files: %s\n%s", s.Purpose, s.Command, tail(failed.Output, 2500), strings.Join(r.projectFiles(40), ", "), installedPackages(r.root))
 	raw, err := r.modelCall(ctx, s.ID+"_cmdfix", "fix command "+s.ID, fixCommandSystemPrompt, user, 512)
 	if err != nil {
 		return failed, err
@@ -492,6 +619,17 @@ func (r *authorRun) expandOne(ctx context.Context, m *milestone, id string) ([]a
 		}
 		steps, _, _ = parseSteps(raw, m.ID)
 	}
+	if len(steps) > 0 && len(steps) < 3 && r.budgetLeft() {
+		// A one- or two-step plan almost always skips part of the goal.
+		retry := user + fmt.Sprintf("\nYour previous plan had only %d step(s):\n%s\nThat does not cover the whole milestone goal. Return the complete step list.", len(steps), clip(raw, 1500))
+		raw2, err := r.modelCall(ctx, id+"_plan3", "plan steps for "+id+" (complete the plan)", expandSystemPrompt, retry, maxPlanJSONTokens)
+		if err != nil {
+			return nil, err
+		}
+		if more, _, ok := parseSteps(raw2, m.ID); ok && len(more) > len(steps) {
+			steps = more
+		}
+	}
 	if len(steps) > maxStepsPerMilestone {
 		steps = steps[:maxStepsPerMilestone]
 	}
@@ -502,8 +640,23 @@ func (r *authorRun) review(ctx context.Context, m *milestone) ([]agentStep, erro
 	var buf strings.Builder
 	buf.WriteString(r.milestoneContext(m))
 	buf.WriteString("\nSteps that ran:\n")
-	for _, s := range m.Steps {
-		fmt.Fprintf(&buf, "- [%s] %s: %s\n", s.Status, s.label(), clip(s.Purpose, 120))
+	// Failed steps first; a large milestone lists at most 40 steps.
+	listed := 0
+	for pass := 0; pass < 2; pass++ {
+		for _, s := range m.Steps {
+			failed := s.Status != "done" && s.Status != "skipped"
+			if (pass == 0) != failed || listed >= 40 {
+				continue
+			}
+			fmt.Fprintf(&buf, "- [%s] %s: %s\n", s.Status, s.label(), clip(s.Purpose, 100))
+			listed++
+		}
+	}
+	if len(m.Steps) > listed {
+		fmt.Fprintf(&buf, "- ... and %d more done steps\n", len(m.Steps)-listed)
+	}
+	if r.lastGate != "" {
+		buf.WriteString("\nThe typecheck still fails. First errors:\n" + r.lastGate + "\nAdd steps that fix the cause (for example a missing module file), not only the symptoms.\n")
 	}
 	buf.WriteString("\nExports of the files this milestone wrote:\n")
 	var paths []string
@@ -530,7 +683,7 @@ func (r *authorRun) review(ctx context.Context, m *milestone) ([]agentStep, erro
 // milestoneContext is what the model sees when it plans or reviews a milestone.
 func (r *authorRun) milestoneContext(m *milestone) string {
 	var buf strings.Builder
-	fmt.Fprintf(&buf, "Project goal (short): %s\n\nArchitecture notes (yours):\n%s\n\n", clip(r.goal, 1500), r.plan.Notes)
+	fmt.Fprintf(&buf, "Project goal (opening of the user request):\n%s\n\nArchitecture notes (yours):\n%s\n\n", clip(r.goal, 4000), r.plan.Notes)
 	buf.WriteString("All milestones:\n")
 	for _, x := range r.plan.Milestones {
 		fmt.Fprintf(&buf, "- [%s] %s %s\n", mark(x.Status), x.ID, x.Title)
@@ -545,6 +698,7 @@ func (r *authorRun) milestoneContext(m *milestone) string {
 		buf.WriteString("\nAPI contracts for this milestone:\n" + c + "\n")
 	}
 	buf.WriteString("\nProject files now: " + strings.Join(r.projectFiles(160), ", ") + "\n")
+	buf.WriteString(installedPackages(r.root))
 	return buf.String()
 }
 
@@ -628,6 +782,7 @@ func (r *authorRun) modelCall(ctx context.Context, id, label, system, user strin
 	}
 	r.n++
 	r.e.emit(Event{Kind: EventTaskStart, TaskID: id, Message: label, TaskIndex: r.n, TaskTotal: r.n, Stats: r.ledger.Stats()})
+	user = fitMessage(user)
 	messages := []llm.Message{{Role: llm.RoleSystem, Content: system}, {Role: llm.RoleUser, Content: user}}
 	promptTokens, err := r.e.provider.CountTokens(ctx, r.e.cfg.Model, messages, nil)
 	if err != nil {
@@ -662,8 +817,11 @@ func (r *authorRun) writeFile(ctx context.Context, s agentStep, m *milestone, re
 	if err != nil {
 		return TaskResult{}, err
 	}
+	r.mu.Lock()
 	r.n++
-	r.e.emit(Event{Kind: EventTaskStart, TaskID: id, Message: label, TaskIndex: r.n, TaskTotal: r.n, Stats: r.ledger.Stats()})
+	idx := r.n
+	r.mu.Unlock()
+	r.e.emit(Event{Kind: EventTaskStart, TaskID: id, Message: label, TaskIndex: idx, TaskTotal: idx, Stats: r.ledger.Stats()})
 	task := MicroTask{ID: id, Goal: label}
 
 	var services []string
@@ -672,7 +830,7 @@ func (r *authorRun) writeFile(ctx context.Context, s agentStep, m *milestone, re
 	}
 	messages := []llm.Message{
 		{Role: llm.RoleSystem, Content: authorSystemPrompt},
-		{Role: llm.RoleUser, Content: r.filePrompt(s, services, repair, 9000, 6000)},
+		{Role: llm.RoleUser, Content: fitMessage(r.filePrompt(s, services, repair, 9000, 6000))},
 	}
 	promptTokens, err := r.e.provider.CountTokens(ctx, r.e.cfg.Model, messages, nil)
 	if err != nil {
@@ -726,7 +884,12 @@ func (r *authorRun) writeFile(ctx context.Context, s agentStep, m *milestone, re
 func (r *authorRun) filePrompt(s agentStep, services []string, repair string, depBudget, contractBudget int) string {
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "Architecture notes:\n%s\n\nAPI base URL comes from import.meta.env.VITE_API_BASE_URL (%s). Endpoint paths are relative to it.\nResponse envelope:\n%s\n\n", r.plan.Notes, r.plan.APIBase, r.spec.Envelope)
-	fmt.Fprintf(&buf, "File: %s\nPurpose: %s\n\n", s.Path, s.Purpose)
+	buf.WriteString(installedPackages(r.root) + "Import libraries only from these installed packages (React Query is @tanstack/react-query).\n\n")
+	if strings.Contains(repair, "Rewrite it from scratch") {
+		fmt.Fprintf(&buf, "File: %s\nOriginal purpose (it led to errors; satisfy only the parts that can type-check, and never wrap or redefine library functions): %s\n\n", s.Path, s.Purpose)
+	} else {
+		fmt.Fprintf(&buf, "File: %s\nPurpose: %s\n\n", s.Path, s.Purpose)
+	}
 	if c := r.contracts(relevantServices(s, services, r.spec), contractBudget); c != "" {
 		buf.WriteString("API contract:\n" + c + "\n\n")
 	}
@@ -738,9 +901,19 @@ func (r *authorRun) filePrompt(s agentStep, services []string, repair string, de
 	if d := depExports(r.root, s.Path, s.Deps, depBudget); d != "" {
 		buf.WriteString("Available exports (local files you may import, with their exact exports):\n" + d + "\n")
 	}
-	if repair != "" {
+	if repair != "" && strings.Contains(repair, "Rewrite it from scratch") {
+		// Showing the failing file makes a small model copy it again.
+		buf.WriteString("Project files (import only from these): " + strings.Join(r.projectFiles(200), ", ") + "\n\n")
+		if used := r.usedExports(s.Path); len(used) > 0 {
+			buf.WriteString("Other files import these names from this file; keep them exported: " + strings.Join(used, ", ") + "\n\n")
+		} else {
+			buf.WriteString("No other file imports from this file yet. Export what the purpose needs; drop any design that caused the errors.\n\n")
+		}
+		buf.WriteString("Previous errors (do not reproduce this approach):\n" + repair + "\n\nWrite the whole new file now.\n")
+	} else if repair != "" {
 		cur, _ := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(s.Path)))
-		buf.WriteString("The current file fails the check. Errors:\n" + repair + "\n\nCurrent file:\n```\n" + string(cur) + "\n```\nReturn the whole corrected file.\n")
+		buf.WriteString("Project files (import only from these): " + strings.Join(r.projectFiles(200), ", ") + "\n\n")
+		buf.WriteString("The current file fails the check. Errors:\n" + repair + "\n\nCurrent file:\n```\n" + string(cur) + "\n```\nReturn the whole corrected file. If an import points at a module that does not exist, import from an existing file with a relative path instead.\n")
 	} else if cur, err := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(s.Path))); err == nil && len(cur) < 8000 {
 		buf.WriteString("The file exists already. Current content:\n```\n" + string(cur) + "\n```\nReturn the whole updated file.\n")
 	} else {
@@ -785,6 +958,44 @@ func (r *authorRun) logReply(id, prompt string, resp llm.ChatResponse) {
 			return
 		}
 	}
+}
+
+// installedPackages lists package.json dependencies with their ranges.
+func installedPackages(root string) string {
+	raw, err := os.ReadFile(filepath.Join(root, "package.json"))
+	if err != nil {
+		return "package.json: none yet\n"
+	}
+	var pkg struct {
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if json.Unmarshal(raw, &pkg) != nil {
+		return "package.json: unreadable\n"
+	}
+	list := func(m map[string]string) string {
+		var out []string
+		for k, v := range m {
+			out = append(out, k+"@"+v)
+		}
+		sort.Strings(out)
+		return strings.Join(out, ", ")
+	}
+	return "Installed dependencies: " + list(pkg.Dependencies) + "\nInstalled devDependencies: " + list(pkg.DevDependencies) + "\n"
+}
+
+// maxMessageBytes stays under llama-server's 32 KB message limit.
+const maxMessageBytes = 30000
+
+// fitMessage trims a prompt that would exceed the server's message limit,
+// keeping the start (instructions, contracts) and the end (the request).
+func fitMessage(s string) string {
+	if len(s) <= maxMessageBytes {
+		return s
+	}
+	head := s[:maxMessageBytes*2/3]
+	tailPart := s[len(s)-maxMessageBytes/3+40:]
+	return head + "\n...[trimmed to fit]...\n" + tailPart
 }
 
 func failedTask(task MicroTask, why string) TaskResult {
@@ -903,11 +1114,19 @@ func (r *authorRun) projectReady() (string, bool) {
 
 // gate runs the TypeScript check. Files with errors are rewritten by the model
 // with their errors, then the check runs again. No project yet means no gate.
-func (r *authorRun) gate(ctx context.Context, label string) (bool, error) {
+// A milestone's gate passes when the files it wrote are clean; errors in other
+// files are left for their own milestone or the final gate. A nil scope checks
+// the whole project.
+func (r *authorRun) gate(ctx context.Context, label string, scope map[string]bool) (bool, error) {
 	cmd, ok := r.projectReady()
 	if !ok {
 		return true, nil
 	}
+	maxRounds := repairRoundsPerGate
+	if scope == nil {
+		maxRounds = finalRepairRounds
+	}
+	lastCount := -1
 	for round := 0; ; round++ {
 		r.n++
 		res, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: label + "_tsc", Goal: "typecheck after " + label, Tools: []string{"workspace_terminal"}, ForceCommand: cmd, ForceTimeout: 300}, nil, r.n)
@@ -916,30 +1135,208 @@ func (r *authorRun) gate(ctx context.Context, label string) (bool, error) {
 		}
 		r.results = append(r.results, res)
 		if res.Status != "failed" {
+			r.lastGate = ""
 			return true, nil
 		}
-		if round >= repairRoundsPerGate || !r.budgetLeft() {
+		output := r.fullCheckOutput(ctx, cmd)
+		if n := autofix(r.root, output, scope, r.projectFiles(400)); n > 0 {
+			r.e.emit(Event{Kind: EventToolResult, TaskID: label + "_autofix", Message: fmt.Sprintf("autofix: unused imports and import paths in %d file(s)", n)})
+			output = r.fullCheckOutput(ctx, cmd)
+			if !strings.Contains(output, "error TS") {
+				r.lastGate = ""
+				return true, nil
+			}
+		}
+		// tsc reports no type errors while any file has a syntax error, so a
+		// scoped gate cannot pass then; the broken files join the repair.
+		for _, f := range syntaxErrorFiles(output) {
+			if scope != nil {
+				scope[f] = true
+			}
+		}
+		if scope != nil && len(syntaxErrorFiles(output)) == 0 && len(scopedErrors(groupTSErrors(output), scope)) == 0 {
+			r.lastGate = ""
+			return true, nil
+		}
+		r.lastGate = clip(output, 2500)
+		count := strings.Count(output, "error TS")
+		if round >= maxRounds || !r.budgetLeft() || (lastCount >= 0 && count >= lastCount && round >= repairRoundsPerGate) {
+			// Stop when out of rounds or when repairs stopped reducing errors.
 			return false, nil
 		}
-		if err := r.repair(ctx, cmd); err != nil {
+		lastCount = count
+		if err := r.repair(ctx, cmd, scope); err != nil {
 			return false, err
 		}
 	}
 }
 
-func (r *authorRun) repair(ctx context.Context, cmd string) error {
-	byFile := groupTSErrors(r.fullCheckOutput(ctx, cmd))
+// healShared repairs errors in shared code (lib, types, components, or any file
+// imported by two or more files) before a new milestone builds on it. Services
+// written against a broken base inherit its errors.
+func (r *authorRun) healShared(ctx context.Context) error {
+	cmd, ok := r.projectReady()
+	if !ok {
+		return nil
+	}
+	for round := 0; round < repairRoundsPerGate && r.budgetLeft(); round++ {
+		byFile := groupTSErrors(r.fullCheckOutput(ctx, cmd))
+		scope := r.sharedFiles()
+		if len(scopedErrors(byFile, scope)) == 0 {
+			return nil
+		}
+		r.e.emit(Event{Kind: EventPlanReady, Message: "repairing shared files before the next milestone", Stats: r.ledger.Stats()})
+		if err := r.repair(ctx, cmd, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sharedFiles is the set of files other code depends on.
+func (r *authorRun) sharedFiles() map[string]bool {
+	shared := map[string]bool{}
+	importers := map[string]int{}
+	for _, f := range r.projectFiles(400) {
+		if !(strings.HasSuffix(f, ".ts") || strings.HasSuffix(f, ".tsx")) {
+			continue
+		}
+		if strings.HasPrefix(f, "src/lib/") || strings.HasPrefix(f, "src/types/") || strings.HasPrefix(f, "src/components/") || strings.HasPrefix(f, "src/hooks/") {
+			shared[f] = true
+		}
+		for _, dep := range importedFiles(r.root, f) {
+			// Only imports across features make a file shared.
+			if featureOf(dep) != "" && featureOf(dep) == featureOf(f) {
+				continue
+			}
+			importers[dep]++
+		}
+	}
+	for f, n := range importers {
+		if n >= 2 {
+			shared[f] = true
+		}
+	}
+	return shared
+}
+
+// featureOf returns "src/features/<name>" for a feature file, else "".
+func featureOf(f string) string {
+	parts := strings.Split(f, "/")
+	if len(parts) >= 3 && parts[0] == "src" && parts[1] == "features" {
+		return strings.Join(parts[:3], "/")
+	}
+	return ""
+}
+
+var syntaxErr = regexp.MustCompile(`^((?:src/)?[^(:\s]+\.tsx?)\(\d+,\d+\): error TS1\d{3}:`)
+
+// syntaxErrorFiles lists files with parse errors (TS1xxx).
+func syntaxErrorFiles(output string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, line := range strings.Split(output, "\n") {
+		if m := syntaxErr.FindStringSubmatch(strings.TrimSpace(line)); m != nil && !seen[m[1]] {
+			seen[m[1]] = true
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+func scopedErrors(byFile map[string][]string, scope map[string]bool) map[string][]string {
+	if scope == nil {
+		return byFile
+	}
+	out := map[string][]string{}
+	for f, errs := range byFile {
+		if scope[f] {
+			out[f] = errs
+		}
+	}
+	return out
+}
+
+// milestoneScope is the set of files a milestone wrote, plus every other file
+// in the same feature folders (files created later to fill missing imports).
+func (r *authorRun) milestoneScope(m *milestone) map[string]bool {
+	scope := map[string]bool{}
+	dirs := map[string]bool{}
+	for _, s := range m.Steps {
+		if s.Type == "file" {
+			scope[s.Path] = true
+			if strings.HasPrefix(s.Path, "src/features/") {
+				dirs[filepath.ToSlash(filepath.Dir(s.Path))] = true
+			}
+		}
+	}
+	for _, f := range r.projectFiles(400) {
+		if dirs[filepath.ToSlash(filepath.Dir(f))] {
+			scope[f] = true
+		}
+	}
+	return scope
+}
+
+func (r *authorRun) repair(ctx context.Context, cmd string, scope map[string]bool) error {
+	output := r.fullCheckOutput(ctx, cmd)
+	if pkgs := missingPackages(r.root, output); len(pkgs) > 0 {
+		r.n++
+		res, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: "install_missing", Goal: "install packages that imports need: " + strings.Join(pkgs, " "), Tools: []string{"workspace_terminal"}, ForceCommand: "npm install " + strings.Join(pkgs, " "), ForceTimeout: 300}, nil, r.n)
+		if err != nil {
+			return err
+		}
+		r.results = append(r.results, res)
+		output = r.fullCheckOutput(ctx, cmd)
+	}
+	if autofix(r.root, output, scope, r.projectFiles(400)) > 0 {
+		output = r.fullCheckOutput(ctx, cmd)
+	}
+	created, err := r.createMissingModules(ctx, output, scope)
+	if err != nil {
+		return err
+	}
+	provided, err := r.provideMissingExports(ctx, output, scope)
+	if err != nil {
+		return err
+	}
+	created += provided
+	if created > 0 {
+		// New modules change the error list; recheck before per-file repairs.
+		output = r.fullCheckOutput(ctx, cmd)
+	}
+	byFile := scopedErrors(groupTSErrors(output), scope)
 	files := make([]string, 0, len(byFile))
 	for f := range byFile {
 		files = append(files, f)
 	}
-	sort.Strings(files)
-	if len(files) > maxRepairFilesPerRound {
-		files = files[:maxRepairFilesPerRound]
+	// Least-repaired files first, so a long error list is worked through
+	// instead of the same alphabetical head every round.
+	sort.Slice(files, func(i, j int) bool {
+		ci, cj := r.plan.Repairs[files[i]], r.plan.Repairs[files[j]]
+		if ci != cj {
+			return ci < cj
+		}
+		return files[i] < files[j]
+	})
+	limit := maxRepairFilesPerRound
+	if scope == nil {
+		// The final gate works through the whole project.
+		limit = finalRepairFilesPerRound
 	}
+	if len(files) > limit {
+		files = files[:limit]
+	}
+	before := countErrorsByFile(output)
+	backups := map[string][]byte{}
+	var jobs []repairJob
+	defer func() { r.revertRegressions(ctx, cmd, before, backups) }()
 	for _, f := range files {
 		if !r.budgetLeft() {
 			return nil
+		}
+		if old, err := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(f))); err == nil {
+			backups[f] = old
 		}
 		step, ok := r.plan.stepFor(f)
 		if !ok {
@@ -947,13 +1344,527 @@ func (r *authorRun) repair(ctx context.Context, cmd string) error {
 		}
 		step.ID = "fix_" + kebab(strings.ReplaceAll(f, "/", "_"))
 		step.Deps = append(step.Deps, importedFiles(r.root, f)...)
-		res, err := r.writeFile(ctx, step, r.milestoneOf(f), strings.Join(byFile[f], "\n"))
+		step.Deps = append(step.Deps, r.exportersOf(unknownNames(byFile[f]), f)...)
+		if r.plan.Repairs == nil {
+			r.plan.Repairs = map[string]int{}
+		}
+		r.plan.Repairs[f]++
+		count := r.plan.Repairs[f]
+		errs := strings.Join(annotateErrors(r.root, f, byFile[f]), "\n")
+		if count > 2 && count%3 != 1 {
+			// Patching the same approach keeps failing: start over, simpler.
+			errs += "\n\nThis file has failed " + fmt.Sprint(count-1) + " repairs. If its purpose asks for a design that cannot type-check (for example redefining an imported name), follow the library notes instead of the purpose. Do not patch it. Rewrite it from scratch, correctly: use the installed libraries the way their documentation shows (for example QueryClient and useQuery from @tanstack/react-query), and keep the code straightforward. Never stub, fake, or hollow out behaviour (no `null as unknown`, no placeholder returns)."
+		}
+		jobs = append(jobs, repairJob{step: step, owner: r.milestoneOf(f), errs: errs})
+	}
+	return r.runRepairJobs(ctx, jobs)
+}
+
+type repairJob struct {
+	step  agentStep
+	owner *milestone
+	errs  string
+}
+
+// repairParallelism is how many file repairs run at once; llama-server serves
+// several slots, and two prompts fit its shared context.
+const repairParallelism = 2
+
+func (r *authorRun) runRepairJobs(ctx context.Context, jobs []repairJob) error {
+	sem := make(chan struct{}, repairParallelism)
+	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
+	for _, job := range jobs {
+		if !r.budgetLeft() {
+			break
+		}
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(job repairJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			res, err := r.writeFile(ctx, job.step, job.owner, job.errs)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+				return
+			}
+			r.mu.Lock()
+			r.results = append(r.results, res)
+			r.mu.Unlock()
+		}(job)
+	}
+	wg.Wait()
+	return firstErr
+}
+
+var (
+	missingModuleErr = regexp.MustCompile(`^((?:src/)?[^(:\s]+\.tsx?)\(\d+,\d+\): error TS2307: Cannot find module '([^']+)'`)
+	unknownNameErr   = regexp.MustCompile(`TS2304: Cannot find name '([A-Za-z0-9_$]+)'|TS2552: Cannot find name '([A-Za-z0-9_$]+)'`)
+)
+
+// createMissingModules asks the model to write local modules that files
+// import but that do not exist. A file repair cannot fix those: it can only
+// edit the importer.
+func (r *authorRun) createMissingModules(ctx context.Context, output string, scope map[string]bool) (int, error) {
+	type need struct {
+		names     map[string]bool
+		importers []string
+	}
+	needs := map[string]*need{}
+	var order []string
+	for _, line := range strings.Split(output, "\n") {
+		m := missingModuleErr.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		importer, spec := m[1], m[2]
+		if scope != nil && !scope[importer] {
+			continue
+		}
+		target, ok := resolveLocalModule(importer, spec)
+		if !ok || moduleExists(r.root, target) || r.existsElsewhere(target) {
+			// A wrong path to an existing module is fixed in the importer.
+			continue
+		}
+		n := needs[target]
+		if n == nil {
+			n = &need{names: map[string]bool{}}
+			needs[target] = n
+			order = append(order, target)
+		}
+		n.importers = append(n.importers, importer)
+		for _, name := range importedNames(r.root, importer, spec) {
+			n.names[name] = true
+		}
+	}
+	created := 0
+	for _, target := range order {
+		if !r.budgetLeft() || created >= 3 {
+			break
+		}
+		n := needs[target]
+		var names []string
+		component := false
+		for name := range n.names {
+			names = append(names, name)
+			if name != "" && name[0] >= 'A' && name[0] <= 'Z' && !strings.HasSuffix(name, "Props") {
+				component = true
+			}
+		}
+		sort.Strings(names)
+		target = r.placeModule(target)
+		path := target + ".ts"
+		if component {
+			path = target + ".tsx"
+		}
+		purpose := fmt.Sprintf("This module is imported but missing. Create it. It must export: %s. Imported by: %s.", strings.Join(names, ", "), strings.Join(n.importers, ", "))
+		if len(names) == 1 && names[0] == "cn" {
+			purpose += " cn(...inputs: ClassValue[]) merges class names with clsx and tailwind-merge."
+		}
+		step := agentStep{ID: "create_" + kebab(strings.ReplaceAll(path, "/", "_")), Type: "file", Path: path, Purpose: purpose, Deps: nil}
+		owner := r.milestoneOf(n.importers[0])
+		res, err := r.writeFile(ctx, step, owner, "")
 		if err != nil {
-			return err
+			return created, err
 		}
 		r.results = append(r.results, res)
+		if res.Status != "failed" {
+			created++
+			// The new file belongs to its importer's milestone, so that
+			// milestone's gate checks and repairs it too.
+			step.Status = "done"
+			if owner != nil {
+				owner.Steps = append(owner.Steps, step)
+			}
+			if scope != nil {
+				scope[path] = true
+			}
+			r.save()
+		}
 	}
-	return nil
+	return created, nil
+}
+
+var missingExportErr = regexp.MustCompile(`^((?:src/)?[^(:\s]+\.tsx?)\(\d+,\d+\): error (?:TS2305|TS2724|TS2614): Module '"([^"]+)"' has no exported member '([A-Za-z0-9_$]+)'`)
+
+// provideMissingExports fixes the source of a shared-interface mismatch:
+// when several importers expect names a local module does not export (and no
+// other file exports them), the model rewrites that module to add them.
+func (r *authorRun) provideMissingExports(ctx context.Context, output string, scope map[string]bool) (int, error) {
+	type need struct {
+		names     map[string]bool
+		importers map[string]bool
+	}
+	needs := map[string]*need{}
+	index := exportIndex(r.root, r.projectFiles(400))
+	for _, line := range strings.Split(output, "\n") {
+		m := missingExportErr.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		importer, spec, name := m[1], m[2], m[3]
+		if scope != nil && !scope[importer] {
+			continue
+		}
+		base, ok := resolveLocalModule(importer, spec)
+		if !ok {
+			continue
+		}
+		target := ""
+		for _, ext := range []string{".ts", ".tsx", "/index.ts", "/index.tsx"} {
+			if fileExists(r.root, base+ext) {
+				target = base + ext
+				break
+			}
+		}
+		if target == "" {
+			continue
+		}
+		if _, elsewhere := pickExporter(index, importer, name); elsewhere {
+			continue // autofix re-points the import instead
+		}
+		n := needs[target]
+		if n == nil {
+			n = &need{names: map[string]bool{}, importers: map[string]bool{}}
+			needs[target] = n
+		}
+		n.names[name] = true
+		n.importers[importer] = true
+	}
+	// Largest payoff first: modules that the most files depend on.
+	targets := make([]string, 0, len(needs))
+	for t := range needs {
+		targets = append(targets, t)
+	}
+	sort.Slice(targets, func(i, j int) bool { return len(needs[targets[i]].importers) > len(needs[targets[j]].importers) })
+	done := 0
+	for _, target := range targets {
+		if done >= 4 || !r.budgetLeft() {
+			break
+		}
+		n := needs[target]
+		var names, importers []string
+		for k := range n.names {
+			names = append(names, k)
+		}
+		for k := range n.importers {
+			importers = append(importers, k)
+		}
+		sort.Strings(names)
+		sort.Strings(importers)
+		if len(importers) > 6 {
+			importers = importers[:6]
+		}
+		step, ok := r.plan.stepFor(target)
+		if !ok {
+			step = agentStep{Type: "file", Path: target, Purpose: "Existing shared module."}
+		}
+		step.ID = "provide_" + kebab(strings.ReplaceAll(target, "/", "_"))
+		step.Deps = importers
+		errs := fmt.Sprintf("Other files import these names from this module, but it does not export them: %s.\nAdd them as real, working exports that match how the importers use them. Keep every existing export unchanged.\nHow importers use them:\n%s", strings.Join(names, ", "), usageLines(r.root, importers, names, 30))
+		res, err := r.writeFile(ctx, step, r.milestoneOf(target), errs)
+		if err != nil {
+			return done, err
+		}
+		r.mu.Lock()
+		r.results = append(r.results, res)
+		r.mu.Unlock()
+		if res.Status != "failed" {
+			done++
+		}
+	}
+	return done, nil
+}
+
+// usageLines shows how importers use the given names (JSX tags, calls, props).
+func usageLines(root string, files, names []string, max int) string {
+	var out []string
+	for _, f := range files {
+		raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(f)))
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "import ") {
+				continue
+			}
+			for _, n := range names {
+				if strings.Contains(t, n) {
+					out = append(out, f+": "+clip(t, 160))
+					break
+				}
+			}
+			if len(out) >= max {
+				return strings.Join(out, "\n")
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+// resolveLocalModule maps an import specifier to a path without extension.
+// placeModule moves a missing module whose folder does not exist into an
+// existing folder with the same trailing path (an import with too few "../"
+// often points at src/features/components/ui instead of src/components/ui).
+// The importer's path is then fixed by autofix.
+func (r *authorRun) placeModule(target string) string {
+	dir := filepath.ToSlash(filepath.Dir(target))
+	if info, err := os.Stat(filepath.Join(r.root, filepath.FromSlash(dir))); err == nil && info.IsDir() {
+		return target
+	}
+	parts := strings.Split(dir, "/")
+	for k := len(parts) - 1; k >= 1; k-- {
+		tail := strings.Join(parts[k:], "/")
+		cand := "src/" + tail
+		if cand == dir {
+			continue
+		}
+		if info, err := os.Stat(filepath.Join(r.root, filepath.FromSlash(cand))); err == nil && info.IsDir() {
+			return cand + "/" + filepath.Base(target)
+		}
+	}
+	return target
+}
+
+// existsElsewhere reports a file or folder with the target's name somewhere
+// else in src, which means the import path is wrong rather than the module
+// missing.
+func (r *authorRun) existsElsewhere(target string) bool {
+	base := filepath.Base(target)
+	for _, f := range r.projectFiles(400) {
+		stem := strings.TrimSuffix(strings.TrimSuffix(f, ".tsx"), ".ts")
+		if filepath.Base(stem) == base || strings.Contains(f, "/"+base+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveLocalModule(importer, spec string) (string, bool) {
+	switch {
+	case strings.HasPrefix(spec, "@/"):
+		return "src/" + strings.TrimPrefix(spec, "@/"), true
+	case strings.HasPrefix(spec, "."):
+		p := filepath.ToSlash(filepath.Clean(filepath.Join(filepath.Dir(importer), spec)))
+		if strings.HasPrefix(p, "..") || !strings.HasPrefix(p, "src/") || strings.HasPrefix(p, "src/src/") {
+			return "", false
+		}
+		return strings.TrimSuffix(strings.TrimSuffix(p, ".ts"), ".tsx"), true
+	}
+	return "", false
+}
+
+func moduleExists(root, base string) bool {
+	for _, ext := range []string{".ts", ".tsx", "/index.ts", "/index.tsx", ""} {
+		if fileExists(root, base+ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// importedNames lists the names a file imports from one specifier.
+func importedNames(root, file, spec string) []string {
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file)))
+	if err != nil {
+		return nil
+	}
+	pat := regexp.MustCompile(`import\s+(?:type\s+)?\{([^}]*)\}\s+from\s+["']` + regexp.QuoteMeta(spec) + `["']`)
+	var out []string
+	for _, m := range pat.FindAllStringSubmatch(string(raw), -1) {
+		for _, part := range strings.Split(m[1], ",") {
+			part = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "type "))
+			if i := strings.Index(part, " as "); i > 0 {
+				part = part[:i]
+			}
+			if part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+var errLineCol = regexp.MustCompile(`^line (\d+) col (\d+) `)
+
+// annotateErrors adds the offending source line, with one line of context, to
+// each error. A small model cannot count lines in a pasted file.
+func annotateErrors(root, file string, errs []string) []string {
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(file)))
+	if err != nil {
+		return errs
+	}
+	lines := strings.Split(string(raw), "\n")
+	out := make([]string, 0, len(errs))
+	for _, e := range errs {
+		m := errLineCol.FindStringSubmatch(e)
+		if m == nil {
+			out = append(out, e)
+			continue
+		}
+		var n int
+		fmt.Sscanf(m[1], "%d", &n)
+		var ctx []string
+		for i := n - 1; i <= n+1; i++ {
+			if i >= 1 && i <= len(lines) {
+				marker := "   "
+				if i == n {
+					marker = ">> "
+				}
+				ctx = append(ctx, fmt.Sprintf("%s%d| %s", marker, i, lines[i-1]))
+			}
+		}
+		item := e + "\n" + strings.Join(ctx, "\n")
+		if h := errorHint(e); h != "" {
+			item += "\nHint: " + h
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+// errorHint gives the usual fix for TypeScript errors a small model gets wrong.
+func errorHint(e string) string {
+	switch {
+	case regexp.MustCompile(`TS1(005|128|109|003|002):`).MatchString(e):
+		return "syntax error: a quote, bracket, or brace is not closed on the marked line. For a zod form type write type FormValues = z.infer<typeof schema>, not schema[\"_input\"]."
+	case strings.Contains(e, "MutationFunction") || strings.Contains(e, "QueryFunction"):
+		return "mutationFn/queryFn must be a function, not a call: mutationFn: (vars) => removeItem(vars.a, vars.b) or queryFn: () => fetchItem(id)."
+	case strings.Contains(e, "refers to a value, but is being used as a type"):
+		return "for a zod schema use type X = z.infer<typeof schemaName>; for other values use typeof name."
+	case strings.Contains(e, "Did you mean"):
+		return "use the name the compiler suggests, or import the right one from the file that exports it."
+	case strings.Contains(e, "is of type 'unknown'"):
+		return "give the variable its real type (for example the model type from the API types file) or narrow it before use."
+	case strings.Contains(e, "Property 'mutateAsync' does not exist") || strings.Contains(e, "Property 'isPending' does not exist"):
+		return "call the mutation hook (const m = useXxx()) and use m.mutateAsync / m.isPending; do not call the API function directly."
+	case strings.Contains(e, "Property 'data' does not exist on type 'Promise"):
+		return "await the promise or use the React Query hook result's data; a Promise has no data property."
+	case strings.Contains(e, "Property 'value' does not exist on type 'UseFormRegisterReturn"):
+		return "register() returns input props: spread them {...register(\"name\")} and read values with getValues/watch or handleSubmit."
+	case strings.Contains(e, "Import declaration conflicts with local declaration"):
+		return "remove the import or rename the local declaration; do not redeclare an imported name."
+	case strings.Contains(e, "implicitly has an 'any' type"):
+		return "add an explicit parameter type."
+	case strings.Contains(e, "possibly 'undefined'") || strings.Contains(e, "possibly 'null'"):
+		return "guard with optional chaining (?.) or a default (?? value)."
+	}
+	return ""
+}
+
+// usedExports lists the names other project files import from file.
+func (r *authorRun) usedExports(file string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range r.projectFiles(400) {
+		if f == file || !(strings.HasSuffix(f, ".ts") || strings.HasSuffix(f, ".tsx")) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(f)))
+		if err != nil {
+			continue
+		}
+		for _, m := range importFrom.FindAllStringSubmatch(string(raw), -1) {
+			target, ok := resolveLocalModule(f, m[1])
+			if !ok || !(target+".ts" == file || target+".tsx" == file || target == strings.TrimSuffix(strings.TrimSuffix(file, ".tsx"), ".ts")) {
+				continue
+			}
+			for _, n := range importedNames(r.root, f, m[1]) {
+				if !seen[n] {
+					seen[n] = true
+					out = append(out, n)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func unknownNames(errs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range errs {
+		for _, m := range unknownNameErr.FindAllStringSubmatch(e, -1) {
+			name := m[1]
+			if name == "" {
+				name = m[2]
+			}
+			if name != "" && !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	return out
+}
+
+// exportersOf finds project files that export the given names, so a repair
+// can import them instead of guessing.
+func (r *authorRun) exportersOf(names []string, self string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	var out []string
+	for _, f := range r.projectFiles(400) {
+		if f == self || !(strings.HasSuffix(f, ".ts") || strings.HasSuffix(f, ".tsx")) {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(f)))
+		if err != nil {
+			continue
+		}
+		for _, n := range names {
+			if regexp.MustCompile(`export\s+(?:default\s+)?(?:async\s+)?(?:function|const|let|class|type|interface)\s+` + regexp.QuoteMeta(n) + `\b`).Match(raw) {
+				out = append(out, f)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// countErrorsByFile counts every error per file (groupTSErrors caps the list).
+func countErrorsByFile(output string) map[string]int {
+	counts := map[string]int{}
+	for _, line := range strings.Split(output, "\n") {
+		if m := tscError.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			counts[m[1]]++
+		}
+	}
+	return counts
+}
+
+// revertRegressions restores files that a repair round left with more errors
+// than before, so repairs never make the project worse.
+func (r *authorRun) revertRegressions(ctx context.Context, cmd string, before map[string]int, backups map[string][]byte) {
+	if len(backups) == 0 {
+		return
+	}
+	out := r.fullCheckOutput(ctx, cmd)
+	after := countErrorsByFile(out)
+	broken := map[string]bool{}
+	for _, f := range syntaxErrorFiles(out) {
+		broken[f] = true
+	}
+	reverted := 0
+	for f, old := range backups {
+		// A syntax error hides every other error, so it always counts as worse.
+		if after[f] > before[f] || broken[f] {
+			if os.WriteFile(filepath.Join(r.root, filepath.FromSlash(f)), old, 0o644) == nil {
+				reverted++
+			}
+		}
+	}
+	if reverted > 0 {
+		r.e.emit(Event{Kind: EventToolResult, TaskID: "revert", Message: fmt.Sprintf("reverted %d repair(s) that added errors", reverted)})
+	}
 }
 
 func (r *authorRun) milestoneOf(file string) *milestone {
@@ -967,7 +1878,7 @@ func (r *authorRun) milestoneOf(file string) *milestone {
 	return nil
 }
 
-var importFrom = regexp.MustCompile(`from\s+["'](\.[^"']+)["']`)
+var importFrom = regexp.MustCompile(`from\s+["']((?:\.|@/)[^"']+)["']`)
 
 // importedFiles resolves the relative imports of a file so a repair sees the
 // real exports it uses.
@@ -979,6 +1890,9 @@ func importedFiles(root, file string) []string {
 	var out []string
 	for _, m := range importFrom.FindAllStringSubmatch(string(raw), -1) {
 		base := filepath.ToSlash(filepath.Join(filepath.Dir(file), m[1]))
+		if strings.HasPrefix(m[1], "@/") {
+			base = "src/" + strings.TrimPrefix(m[1], "@/")
+		}
 		for _, ext := range []string{"", ".ts", ".tsx", "/index.ts", "/index.tsx"} {
 			if fileExists(root, base+ext) && (strings.HasSuffix(base+ext, ".ts") || strings.HasSuffix(base+ext, ".tsx")) {
 				out = append(out, base+ext)
@@ -992,9 +1906,18 @@ func importedFiles(root, file string) []string {
 // fullCheckOutput reruns a check to read every error line; the task output is
 // clipped and keeps only the tail of long logs.
 func (r *authorRun) fullCheckOutput(ctx context.Context, command string) string {
-	raw, _ := json.Marshal(map[string]any{"command": command + " 2>&1 | head -n 150", "timeout_seconds": 300})
-	out, _ := r.e.tools.Execute(ctx, nil, "workspace_terminal", raw)
-	return out
+	// Tool output is clipped to a few KB; a long tsc report would lose the
+	// errors of later files. Write it to a file and read that instead.
+	outFile := filepath.Join(".minig", "check.out")
+	raw, _ := json.Marshal(map[string]any{"command": command + " > " + outFile + " 2>&1; true", "timeout_seconds": 300})
+	if _, err := r.e.tools.Execute(ctx, nil, "workspace_terminal", raw); err != nil {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(r.root, outFile))
+	if err != nil {
+		return ""
+	}
+	return string(data)
 }
 
 func groupTSErrors(output string) map[string][]string {
@@ -1014,7 +1937,7 @@ func groupTSErrors(output string) map[string][]string {
 // release runs the final gates: typecheck, production build (with repairs),
 // lint (recorded only), preview HTTP 200, and finish_task.
 func (r *authorRun) release(ctx context.Context) (bool, string) {
-	if ok, err := r.gate(ctx, "final"); err != nil || !ok {
+	if ok, err := r.gate(ctx, "final", nil); err != nil || !ok {
 		return false, "final typecheck does not pass"
 	}
 	for round := 0; ; round++ {
@@ -1030,7 +1953,7 @@ func (r *authorRun) release(ctx context.Context) (bool, string) {
 		if round >= repairRoundsPerGate || !r.budgetLeft() {
 			return false, "npm run build fails: " + clip(res.Output, 300)
 		}
-		if err := r.repair(ctx, buildCommand); err != nil {
+		if err := r.repair(ctx, buildCommand, nil); err != nil {
 			return false, err.Error()
 		}
 	}
@@ -1108,6 +2031,30 @@ func (r *authorRun) finish(ctx context.Context, finished bool, stopped string) R
 	}
 	buf.WriteString("Live backend probe: " + probe + "\n")
 	return RunResult{Status: status, Answer: strings.TrimSpace(buf.String()), Tasks: r.results, Planned: len(r.results), Verification: v}
+}
+
+// lockWorkspace stops two minig processes from building in one folder at the
+// same time; they would overwrite each other's files and plan.
+func lockWorkspace(root string) (func(), error) {
+	path := filepath.Join(root, ".minig", "build.lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if raw, err := os.ReadFile(path); err == nil {
+		var pid int
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &pid); err == nil && pid > 0 && pid != os.Getpid() && processAlive(pid) {
+			return nil, fmt.Errorf("another minig process (pid %d) is building in %s; stop it or wait for it to finish", pid, root)
+		}
+	}
+	if err := os.WriteFile(path, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err != nil {
+		return nil, err
+	}
+	return func() { _ = os.Remove(path) }, nil
+}
+
+func processAlive(pid int) bool {
+	_, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	return err == nil
 }
 
 func serviceNames(spec *apiSpec) []string {

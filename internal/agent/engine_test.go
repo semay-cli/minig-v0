@@ -498,7 +498,7 @@ func TestBuildGoalIsPlannedAndWrittenByTheModel(t *testing.T) {
 	cfg := config.Default()
 	cfg.WorkspaceRoot = root
 	cfg.AllowWrite = true
-	cfg.MaxMicroTasks = 10
+	cfg.MaxMicroTasks = 12
 	cfg.TotalRunTokens = 500000
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
@@ -523,9 +523,12 @@ func TestBuildGoalIsPlannedAndWrittenByTheModel(t *testing.T) {
 	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
 		{Content: `{"notes":"src/lib holds the axios client","milestones":[{"title":"Setup","goal":"project exists","services":[]},{"title":"Widgets","goal":"widgets list works","services":["Widgets"]}]}`},
 		{Content: `{"steps":[{"type":"command","command":"true","purpose":"prepare"},{"type":"file","path":"src/lib/a.ts","purpose":"export const a = 1"}]}`},
+		// thin plan retry: same plan
+		{Content: `{"steps":[{"type":"command","command":"true","purpose":"prepare"},{"type":"file","path":"src/lib/a.ts","purpose":"export const a = 1"}]}`},
 		{Content: "I will build a responsive UI using tailwind and then stop."},
 		{Content: "```ts\nexport const a = 1\n```"},
 		{Content: `{"complete":true}`},
+		{Content: `{"steps":[{"type":"file","path":"src/features/widgets/api.ts","purpose":"widgets list api","deps":["src/lib/a.ts"]}]}`},
 		{Content: `{"steps":[{"type":"file","path":"src/features/widgets/api.ts","purpose":"widgets list api","deps":["src/lib/a.ts"]}]}`},
 		{Content: "```ts\nexport const listWidgets = () => 1\n```"},
 		{Content: `{"complete":true}`},
@@ -555,7 +558,7 @@ func TestBuildGoalIsPlannedAndWrittenByTheModel(t *testing.T) {
 	if raw, _ := os.ReadFile(filepath.Join(root, "src", "lib", "a.ts")); string(raw) != "export const a = 1\n" {
 		t.Fatalf("a.ts = %q", raw)
 	}
-	widgetPrompt := mock.Requests[6].Messages[1].Content
+	widgetPrompt := mock.Requests[8].Messages[1].Content
 	if !strings.Contains(widgetPrompt, "GET /widgets") || !strings.Contains(widgetPrompt, "export const a = 1") {
 		t.Fatalf("file prompt lacks contract or dep exports: %s", widgetPrompt)
 	}

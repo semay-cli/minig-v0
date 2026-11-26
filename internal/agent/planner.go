@@ -471,7 +471,56 @@ func extractJSONObject(s string) (string, bool) {
 			}
 		}
 	}
-	return "", false
+	return closeJSON(s[start:])
+}
+
+// closeJSON completes an object whose closing brackets were left off. Small
+// models often stop after the last "]" of a long reply. The result is only
+// returned when it parses.
+func closeJSON(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	s = strings.TrimSuffix(s, "```")
+	s = strings.TrimSpace(s)
+	var stack []byte
+	inString, escaped := false, false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case ch == '\\':
+				escaped = true
+			case ch == '"':
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != ch {
+				return "", false
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+	if inString || len(stack) == 0 {
+		return "", false
+	}
+	out := strings.TrimRight(s, ", \n\t")
+	for i := len(stack) - 1; i >= 0; i-- {
+		out += string(stack[i])
+	}
+	if !json.Valid([]byte(out)) {
+		return "", false
+	}
+	return out, true
 }
 
 // orderDAG validates dependency references, rejects cycles, and returns a topological execution order.
