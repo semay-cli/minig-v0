@@ -78,12 +78,13 @@ Example config file:
   "server_host": "127.0.0.1",
   "server_port": 8090,
   "api_key": "",
-  "max_micro_tasks": 24,
+  "max_micro_tasks": 40,
   "max_steps_per_task": 16,
   "task_context_tokens": 16384,
-  "total_run_tokens": 32768,
+  "total_run_tokens": 262144,
   "temperature": 0.1,
-  "max_retries": 2
+  "max_retries": 2,
+  "max_author_passes": 0
 }
 ```
 
@@ -101,11 +102,17 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_API_KEY` | | Bearer token callers must send to `minig serve` |
 | `MINIG_SERVER_HOST` | `--host` | Bind address for the HTTP API |
 | `MINIG_SERVER_PORT` | `--port` | HTTP port (default 8080) |
-| `MINIG_MAX_MICRO_TASKS` | `--max-tasks` | Cap on planned tasks (1–64, default 24) |
-| `MINIG_MAX_STEPS_PER_TASK` | `--max-steps` | Tool turns inside one task (1–16, default 16) |
-| `MINIG_TASK_CONTEXT_TOKENS` | `--ctx-tokens` | Context budget for one task |
-| `MINIG_TOTAL_RUN_TOKENS` | `--total-tokens` | Token budget for the whole run |
+| `MINIG_MAX_MICRO_TASKS` | `--max-tasks` | Cap on steps per run, including fix and verify steps (1–80, default 40) |
+| `MINIG_MAX_STEPS_PER_TASK` | `--max-steps` | Tool turns inside one task (1–48, default 16) |
+| `MINIG_TASK_CONTEXT_TOKENS` | `--ctx-tokens` | Context budget for one task (default 16384) |
+| `MINIG_TOTAL_RUN_TOKENS` | `--total-tokens` | Token budget for the whole run (default 262144) |
+| `MINIG_MAX_RETRIES` | | Retries of the same tool inside one step (0–5, default 2) |
+| `MINIG_MAX_AUTHOR_PASSES` | | Passes of a planned UI build before it returns (0 = until done or cancelled) |
 | `MINIG_MCP_SERVERS` | `--mcp` | Extra external MCP servers, separated by `;` |
+| `MINIG_WEB_SEARCH` | | `off` disables `web_search` and the error lookup before planning |
+| `MINIG_SEARCH_URL` | | A SearXNG instance for `web_search` instead of DuckDuckGo |
+| `MINIG_DEBUG_PLAN` | | `1` prints raw plans and step-check verdicts on stderr |
+| `MINIG_DEBUG_WORKER` | | `1` prints each worker reply on stderr, `2` adds the prompt |
 
 `--health` checks the model and exits. `--json` prints the run as JSON on stdout. `--quiet` hides the progress lines on stderr. `--version` prints `minig v0.1.0`.
 
@@ -113,27 +120,107 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 
 ## 3. What a run does
 
-Every goal, whether it comes from the terminal, an IDE, or HTTP, follows the same loop:
+Every goal, whether it comes from the terminal, an IDE, or HTTP, goes through four stages. Go stores the state, runs the commands, and decides pass or fail. The model restates the request, plans the steps, and writes the code.
 
-1. **Plan.** The model returns a JSON task list. Each task should name one tool. If it names two or three, minig splits them into a chain before execution. If the plan is not JSON, the goal becomes one answer-only step with no tool schema loaded. The planner asks llama.cpp for a JSON object and retries without that constraint if the server rejects it.
-2. **Execute.** Each step gets a new prompt built from run state: `current_goal`, `completed_steps`, `active_task`, `done_when`, `bound_tools`, `relevant_artifacts`, `last_observation`, and `available_tools_summary`. Only the bound tool's schema is sent (at most three, and one after the split). The model calls that tool once. The raw chat is then dropped; the next turn sees the observation, not the old messages.
-3. **Discover.** The summary lists every tool in one line. `list_available_tools` and `get_tool_schema` return the catalog or one schema when a step is bound to them. A step cannot call a tool whose schema was not loaded.
-4. **Recover.** A failed call stays in `last_observation` with a short hint. The same tool can be retried up to `max_retries` (default 2). A final answer of `{"status":"failed","artifact":"<tool name>"}` starts a new step bound to that tool. Any other failure is split once into at most three smaller steps. Invalid JSON is sent back with only the error, up to three times. Plain text is accepted.
-5. **Fit the context.** Huge log-like tool output is compressed with the same normalizer as `log_template_miner` before it is shown to the model.
-6. **Answer.** One task returns its own answer. Several tasks are summarized into one answer. If you passed `response_schema`, the answer is checked against that JSON Schema and reformatted once if it does not match. Read `structured_output` for the object.
+**Stage 0: commands and sessions.**
+- `/help`, `/tools`, `/status`, `/clear`, `/plan`, `/verify`, and `/resume` are answered without a model call.
+- `/agentmd` and `/compact` run through the engine (section 3.1).
+- Any other prompt is routed against `.minig/history.json`:
+  - `continue`, `keep going`, `next`, or `resume` picks the unfinished task up at its first step that has not run.
+  - A follow-up of earlier work starts from that work's `COMPACT_CONTEXT`. A prompt counts as a follow-up when it names a file an earlier task changed, or when the model confirms that wording such as "now also…" builds on an earlier task.
+  - Anything else is a new task.
+- A request over 800 characters is read part by part, so a requirement in its middle is not dropped.
 
-Progress on the terminal looks like this (stderr). The answer is the only thing on stdout, unless you passed `--json`.
+**Stage 1: evidence.** Before planning, Go collects an `EVIDENCE_SUMMARY`:
+- the related earlier work;
+- the repo rules from `AGENTS.md`, or the README when there is no `AGENTS.md`;
+- the files and symbols the request names, with their tests;
+- the entry points;
+- a web search for a program error quoted in the request.
+
+**Stage 2: plan.** One model call restates the request (goal, type, `done_when`, success criteria, constraints, assumptions) and plans the next three actions. Each task names one tool, its exact target, and a `done_when` that its own output must show. Go then corrects the plan:
+- a task that names two or three tools is split into a chain;
+- an edit step bound to a non-editing tool gets `edit_file`;
+- an empty or vague `done_when` is replaced;
+- commit, push, tag, deploy, and pull-request steps are dropped unless you asked for them (`AGENTS.md` describing a commit style is not a request);
+- a reread of a file already in hand is skipped.
+
+If the plan is not JSON, the goal becomes one answer-only step.
+
+**Stage 3: execute, verify, fix.**
+- Each step gets a fresh prompt built from run state: `current_goal`, `completed_steps`, `active_task`, `done_when`, `bound_tools`, `relevant_artifacts`, `failure_evidence`, `last_observation`, and `available_tools_summary`. Only the bound tool's schema is sent.
+- An edit step also sees the current content of the file it edits.
+- The raw chat is dropped after every turn.
+
+For a request that changes something, every step is checked against its `done_when`:
+- A failed tool call fails the step.
+- An edited Go, JSON, or Python file must still compile or parse.
+- A build or test command that exits 0 meets "passes".
+- Anything else is judged from the real tool output.
+
+A failed step is handled by what went wrong:
+- **A real error in the project:** a fix step sees the exact error, the lines it points at, the file to edit, and a web search for the error. Then the failed step runs again with the same command. This happens at most twice.
+- **Wrong tool input** (an `old_text` that is not in the file): the step is retried with the file as it is now.
+- **Wrong command** (a missing path, script, or make target): the step is retried with the project's real commands.
+- After that, the step is split into smaller steps once, and the remaining steps are planned again.
+
+**Done.** A change request is done only when all of these hold:
+- something actually changed;
+- a test you asked for exists in a test file;
+- the project's own build and test commands ran: the end-to-end check runs the ones the request names or implies (for example `go build ./... && make test`), and the Verifier builds the changed file types;
+- the Verifier confirmed the changed files;
+- the answer claims no change that no step made.
+
+Otherwise the run ends `incomplete` or `unverified`, and the answer says what is missing (`Completion check: NOT met`). Hitting the step limit ends the run the same way, naming the step it stopped before.
+
+The answer comes from the single step, or from a summary of all steps. If you passed `response_schema`, the answer is checked against that JSON Schema and reformatted when it does not match. Read `structured_output` for the object.
+
+Progress on the terminal looks like this (stderr, from a real run of `minig --write "fix the build: go build ./... fails with internal/cart/cart.go:16:15: undefined: shippingFee …"` with a 9B model). The answer is the only thing on stdout, unless you passed `--json`.
 
 ```text
-[plan] decomposed into 2 micro-task(s)
-[1/2 t1] Find the router
-  -> tool search_text({"query":"HandleFunc"})
-[1/2 t1] done (run tokens: 900, remaining: 31868)
-[2/2 t2] Read the match
+[plan] session: new task
+[plan] evidence: rules from AGENTS.md; 4 relevant file(s): README.md, internal/cart/cart.go, AGENTS.md, internal/cart/cart_test.go; web search for "undefined: shippingFee"
+[plan] understood as (coding): fix the build: … — done when go build ./... succeeds and all tests pass
+[plan] decomposed into 3 micro-task(s)
+[1/3 t1] read internal/cart/cart.go to see the current code and confirm the missing function
+  -> tool read_range({"path":"internal/cart/cart.go"})
+[2/3 t2] read internal/cart/cart_test.go to understand the expected behavior of shippingFee
+  -> tool read_range({"path":"internal/cart/cart_test.go"})
+[3/3 t3] edit internal/cart/cart.go to define shippingFee(sum) returning 0 if sum>=50 else 4.99
+  -> tool edit_file({"path":"internal/cart/cart.go", …})
+[plan] end-to-end verification of the success criteria
+[4/4 verify1] End-to-end verification. … The check command `go build ./... && make test` runs first; judge its output.
+  -> tool workspace_terminal({"command":"go build ./... && make test", …})
+[plan] verifier: confirming changes before done
+[0/0 verify] Verifier: run go build ./... && go test ./...
 [synth] synthesizing micro-task results
 ```
 
----
+### 3.1 Sessions, slash commands, and the `.minig` folder
+
+History is one file per project. In `minig acp`, `continue` and `/compact` prefer the current chat's tasks; when the chat has none, they use the most recent tasks in the project. CLI runs share the project's history.
+
+| Command | Model call | What it does |
+|---|---|---|
+| `/help` | no | Lists the commands |
+| `/tools [name]` | no | Lists tools, or one tool's input schema |
+| `/status` | no | Model, workspace, and tool count |
+| `/clear` | no | Drops remembered session notes |
+| `/plan`, `/verify`, `/resume` | no | Read `.minig/state.json`: milestones, the last Verifier verdict, and how to continue |
+| `/agentmd [notes]` | yes | Inspects the repository and writes or updates `AGENTS.md`. The model writes it from collected facts (layout, manifests, scripts, Makefile targets, CI steps, configs, tests, commit style). Commands and paths the repository does not have are sent back once for repair, then removed. With writes off, the text is printed instead |
+| `/compact` | only when long | Summarizes this session's tasks, changed files, decisions, and open issues into `COMPACT_CONTEXT` and saves it to `.minig/compact_context.md` |
+
+The `.minig/` folder exists only when writes are on (`--write`, `acp`, `mcp`) in `local` mode:
+
+| File | Written by | Holds |
+|---|---|---|
+| `history.json` | every run | Up to 40 tasks: request, restatement, steps with status and result, files changed, decisions, open issues, answer |
+| `active_task.md` | every planned run | The current task's restatement, request, and evidence. It replaces the previous one |
+| `compact_context.md` | `/compact` | The last session summary |
+| `state.json` | every run | Goal hash, completed and pending milestones, the last Verifier verdict (read by `/plan`, `/verify`, `/resume`) |
+| `plan.json`, `log/` | UI build loop | The milestone plan and the prompts and replies of each authoring call |
+
+Add `.minig/` to `.gitignore` if you do not want it in commits.
 
 ## 4. Scenario: terminal coding agent
 
@@ -165,6 +252,8 @@ minig --write "Add a one-line comment above NewServer explaining the HTTP API"
 ```
 
 Edits stay inside `--workspace`. Paths that escape the root, and symlinks that would, are rejected. `edit_file` only replaces a snippet that occurs once. If indentation does not match, the tool names a nearby line and the model can read that range and try again.
+
+A request worded as a change (`fix`, `add`, `update`, `refactor`…) has every step checked against its `done_when`, and the run ends with the project's own commands: the build and test commands the request names or implies (for example `go build ./... && make test`, or the `npm` scripts), then the Verifier's build for the changed files. Ask for a test and the run is not done until a test file changes. Nothing is committed unless you ask.
 
 ### Machine-readable output
 
@@ -206,6 +295,12 @@ When the editor advertises the capability, minig does not touch the file itself:
 - `terminal/create` for `workspace_terminal`
 
 The diff and the permission prompt then belong to the editor. `minig acp` turns writes on so those tools exist. Set `MINIG_ALLOW_WRITE=false` in the IDE `env` block if you want a read-only session.
+
+The project folder comes from the client. minig starts from the `cwd` the editor sends. A directory named in the prompt wins over it, and a follow-up goes to the nearest folder holding a minig plan (the folder itself, a parent, or a subfolder). When it switches, the chat shows `Working in <path>`.
+
+The slash commands from section 3.1 appear in the editor's command menu. `continue` in the same chat resumes that chat's unfinished task. A planned UI build keeps running pass after pass until it is finished or you cancel it in the editor (`session/cancel`). Set `MINIG_MAX_AUTHOR_PASSES` to cap the passes.
+
+After you rebuild or reinstall `minig`, restart the agent server in the editor (or the editor itself). A running `minig acp` keeps the old binary.
 
 Each developer sets their own model in the IDE config. Restarting minig is not required when you change that file and start a new chat. Ready-made fragments live in [`configs/ide/`](../configs/ide/).
 
@@ -496,6 +591,10 @@ Headless tools are always available in `none` and `ephemeral` mode, and also in 
 | `web_fetch` | Download a URL and strip HTML to text. |
 | `doc_extract` | Same idea for a runbook or OpenAPI doc, or for HTML you already have in `content`. |
 | `session_scratchpad` | `set` / `get` / `list` / `delete` keys for this run only. Dropped when the HTTP request or process ends. |
+| `web_search` | Search the web for an error message or an API (DuckDuckGo, or SearXNG with `MINIG_SEARCH_URL`). Paths, user names, and e-mail addresses are removed from the query. `MINIG_WEB_SEARCH=off` disables it. |
+| `browser_check` | Render a URL in headless Chrome (`MINIG_CHROME` names the binary). The first line is `RESULT: PASS` or `RESULT: FAIL` with a blank page, uncaught exceptions, failed resources, or missing `expect_text`. |
+| `json_doc` | Read a large JSON or OpenAPI document page by page, or by tag, schema, or operation. |
+| `finish_task` | Ends a run only after the Verifier, or the UI build checks, have passed. |
 
 Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 
@@ -508,9 +607,15 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 | `file_info` | always | Size, line count, mode, mtime |
 | `workspace_code` | always | `search` (ripgrep or a walker), `symbols`, `git_diff`, `git_log`, `read`. `patch` only if writes are on |
 | `git` | always | `status`, `diff`, `log`, `show`, `blame`, `branch`. `add`, `commit`, and `checkout` only if writes are on |
+| `git_insights` | always | `overview`, `hotspots`, `churn`, `history`, `coupling`, `largest`, `languages`, `compare`, `pickaxe` |
+| `sql_analyze` | always | Schema from migrations, `.sql`, and `schema.prisma`; SQL in code; string-built SQL, `UPDATE`/`DELETE` without `WHERE`, missing keys and indexes |
+| `log_analyze` | always | Workspace logs, `/var/log`, `MINIG_LOG_DIRS`, `docker:<container>`, `journal:<unit>`: levels, top errors, stack traces, HTTP status classes; `mode=filter` |
+| `sys_inspect` | always | `ports`, `port`, `processes`, `resources`, `docker`, `versions` |
+| `graphql` | always | `introspect` (queries, mutations, types that map to tables) or `query`. Mutations need `allow_mutation` and writes |
 | `create_file`, `mkdir` | `--write`, or `acp` / `mcp` | Create a file that must not already exist, or create a directory |
 | `write_file`, `edit_file`, `append_file`, `delete_file` | `--write`, or `acp` / `mcp` | Overwrite, patch, append, or remove a file inside the workspace |
 | `workspace_terminal` | same as writes | Run a shell command with the workspace as cwd. Commands such as `rm -rf /` are refused |
+| `generate_ui` | same as writes | Scaffold a frontend from an OpenAPI document, only when the request asks to build a UI |
 
 `acp` routes the file and terminal tools through the IDE when the IDE says it can handle them.
 
@@ -520,8 +625,8 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 
 Defaults are aimed at a 7B model on a 16K context:
 
-- 24 tasks per run, 16 tool steps per task
-- 16,384 tokens of context per task, 32,768 tokens for the whole run
+- 40 steps per run (fix, retry, and verify steps count), 16 tool turns per step
+- 16,384 tokens of context per step, 262,144 tokens for the whole run
 - Tool output capped (default 8 KiB) and then truncated again to fit the task window
 - Model HTTP timeout 45s, tool timeout 10s
 - Temperature 0.1
@@ -548,12 +653,20 @@ File tools resolve every path under the workspace root and reject symlink escape
 | Tool trace `error` on `sandbox_python` | `python3` is missing, or the script exited non-zero. The stderr is in the error string. |
 | IDE session never answers | `LLAMA_CPP_URL` in the IDE `env` is wrong, or `minig` is not on the PATH the editor uses. Run `minig --url … --health` with the same URL. |
 | Edits do not appear in `minig acp` | The IDE client did not advertise `fs.writeTextFile`, or it denied the write. Check the editor permission prompt. |
+| `Completion check: NOT met` in the answer | A check failed: nothing changed, a requested test is missing, a step's `done_when` was not met, or the answer claimed a change no step made. The line says which. Send `continue` to resume from the first unfinished step. |
+| `Stopped at the step limit (40)` | The run used every step. Send `continue`, or raise `--max-tasks` / `MINIG_MAX_MICRO_TASKS` (up to 80). |
+| `continue` starts a new task instead of resuming | No unfinished task is recorded. History is written only with writes on in `local` mode; a CLI run needs `--write`. |
+| The agent made a commit you did not ask for | Rebuild: commit, push, tag, deploy, and pull-request steps are now dropped unless the request asks for them. |
+| Old behavior in the IDE after an update | The editor still runs the old `minig acp` process. Restart the agent server. |
+| You need to see what the model replied | `MINIG_DEBUG_WORKER=1` (replies) or `=2` (replies and prompts); `MINIG_DEBUG_PLAN=1` for plans and step verdicts. |
 
 ---
 
 ## Related pages
 
 - [`technical.md`](./technical.md) — package map, run loop, and how to change the code
+- [`inside-the-hood.md`](./inside-the-hood.md) — one prompt traced through the code, stage by stage
+- [`../summary.md`](../summary.md) — the one-page specification
 - [`ide-setup.md`](./ide-setup.md) — the IDE and `curl` snippets alone
 - [`../examples/python_sre_client.py`](../examples/python_sre_client.py) — a runnable Python caller
 - [`../README.md`](../README.md) — build, flags, and the HTTP examples

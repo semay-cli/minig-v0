@@ -64,12 +64,12 @@ Storage:           Fast NVMe SSD for fast GGUF weight paging
                                             ▼
                       ┌───────────────────────────────────────────┐
                       │              agent.Engine                 │
-                      │  1. Ingestion & Budget Initialization     │
-                      │  2. Micro-Decomposition & Validation      │
-                      │  3. DAG Topological Ordering              │
-                      │  4. Isolated Micro-Task Execution Loop    │
-                      │  5. Diagnostic Error-Fixing Loop          │
-                      │  6. Bounded Synthesis                     │
+                      │  0. Slash Commands & Session Routing      │
+                      │  1. Evidence Before Planning              │
+                      │  2. Fixed Prompt & Micro-Task Planning    │
+                      │  3. Isolated Execution, Step Checks,      │
+                      │     Fix-then-Retry, Completion Gates      │
+                      │  →  Verifier & Bounded Synthesis          │
                       └─────┬──────────────┬──────────────┬───────┘
                             │              │              │
            ┌────────────────┘              │              └────────────────┐
@@ -113,12 +113,16 @@ Storage:           Fast NVMe SSD for fast GGUF weight paging
 
 When a user submits a goal (e.g., *"Refactor the auth middleware to check PostgreSQL revoked_tokens and update tests"*):
 
+0. **Routing and Evidence** (section 3.4): the goal is matched against the session history (continue, follow-up, or new), and Go collects an `EVIDENCE_SUMMARY` before the model plans anything.
 1. **Schema-less Planning Prompt**: The engine queries the local LLM with *zero* tool schemas, providing only a lightweight comma-separated list of tool names. This minimizes token consumption during planning (~150 tokens) and avoids distracting the 7B model.
 2. **JSON Extraction**: The response is parsed with a robust, balanced-delimiter JSON parser (`extractJSONObject`) that automatically ignores conversational prose, markdown code blocks (````json ... ````), and thinking tags (`<think>...</think>`).
 3. **Micro-Task Normalization**:
    - Every task is assigned a unique alphanumeric ID (e.g., `t1`, `t2`, `t3`).
    - Tools are validated against the active tool registry; invalid or hallucinated tools are stripped.
    - Dependencies are checked for self-cycles and non-existent IDs.
+   - A task with two or three tools becomes a chain of one-tool steps.
+   - Commit, push, tag, deploy, and pull-request steps are dropped unless the request asks for them. Repo rules in `AGENTS.md` describe how to work; they never add work.
+   - An edit step bound to a non-editing tool is rebound to `edit_file`/`write_file`, and a vague `done_when` is replaced with what the tool's output shows.
 4. **DAG Topological Sort (Kahn's Algorithm)**:
    - Evaluates in-degree counters for all micro-tasks.
    - Verifies the dependency graph is acyclic.
@@ -133,6 +137,7 @@ When a user submits a goal (e.g., *"Refactor the auth middleware to check Postgr
     {
       "id": "t1",
       "goal": "Read auth/middleware.go to locate token validation logic",
+      "done_when": "the lines that validate the token are shown",
       "depends_on": [],
       "tools": ["read_range", "search_text"]
     },
@@ -168,6 +173,16 @@ When micro-task `t3` executes:
   3. The current micro-task goal.
   4. Only the JSON schemas for `read_range` and `edit_file`.
 - Total starting prompt size: **< 800 tokens**, leaving over **2,500 tokens** of clean space for tool calls and reasoning.
+- An edit step (`t3` here) also gets the current content of the file it edits, so it copies `old_text` from the file instead of inventing it.
+
+### 3.4 Sessions, Evidence, and the Fixed Prompt
+
+Small models plan badly from a bare sentence. Before the first planning call, Go gathers what a human would look at:
+
+1. **Session routing (Stage 0).** Every task is recorded in `.minig/history.json` (written only with writes on). `continue` / `keep going` / `next` resumes the unfinished task at its first step that has not run. A prompt that names a file an earlier task changed, or that the model confirms builds on earlier work, starts from that work's `COMPACT_CONTEXT` (tasks, changed files, decisions, open issues). Anything else starts fresh with no extra model call.
+2. **Slash commands.** `/agentmd` writes or updates `AGENTS.md` from collected repository facts, and removes any command or path the repository does not have. `/compact` saves the session's `COMPACT_CONTEXT`. The other commands (`/help`, `/tools`, `/status`, `/plan`, `/verify`, `/resume`, `/clear`) are answered in Go.
+3. **Evidence (Stage 1).** The planner receives an `EVIDENCE_SUMMARY`: the related prior context, `AGENTS.md` (or the README), the files and symbols the request names ranked by relevance, their tests, the entry points, and a web search for any error message quoted in the request.
+4. **Fixed prompt (Stage 2).** The opening planner call first restates the request as JSON: `goal`, `type` (question, coding, troubleshooting, build…), `done_when`, `success_criteria`, `constraints`, and `missing` (each ambiguity with the assumption made). Every later prompt plans from that restatement, not the raw wording. A request worded as a change (`fix`, `add`, `update`…) is always treated as one, even if the model labels it a question.
 
 ---
 
@@ -209,8 +224,37 @@ When the agent performs modifications, the planner is instructed to generate dis
 
 If a model enters a hallucination loop:
 - **MaxStepsPerTask** (default 16) caps the number of tool iterations within a single micro-task. Once reached, the task exits cleanly with its accumulated partial findings.
-- **MaxTotalTokens** (default 32,768) ensures the overall run never exceeds memory or compute thresholds.
+- **MaxMicroTasks** (default 40) caps the steps of a run, including fix, retry, and verify steps. Reaching it ends the run as `incomplete` and names the step it stopped before; it is not a crash.
+- **MaxTotalTokens** (default 262,144) ensures the overall run never exceeds memory or compute thresholds.
 - **Synthesis Fallback**: If the token budget is exhausted before the synthesis step, `minig` concatenates the task artifacts directly without invoking an extra LLM call, guaranteeing a deterministic result.
+
+### 4.5 Layer 5: Step Verification Against `done_when`
+
+For a request that changes something, every step is checked when it finishes, by Go first and by the model only as a last resort:
+1. A failed tool call, an action step that ran no tool, or a runtime claim backed only by build output fails the step.
+2. An edited Go file must still compile (`go test -run '^$'` on its package), JSON must parse, and Python must pass `py_compile`.
+3. Build or test commands that exit 0 meet a `done_when` that claims success ("passes", "succeeds"), whatever example output the plan imagined.
+4. Otherwise a short judge call reads the real tool output and the `done_when`, and answers met or not met with a reason.
+
+### 4.6 Layer 6: Fix, Then Retry
+
+A failed step is classified before anything is retried:
+- **Real error in the project** (compiler error, failing test, stack trace): a fix step gets the exact error line, the lines of every file the error names, the current content of the file to edit, and a web search for the error. Then the failed step runs again with the same command. At most two rounds, then the step is split or the remaining steps are re-planned.
+- **Wrong tool input** (`old_text` not in the file): the step is retried with the file as it is now.
+- **Wrong command** (missing path, script, or make target): the step is retried with the project's real build and test commands.
+
+A judge verdict alone never starts a code change: a fix step needs a real error signal.
+
+### 4.7 Layer 7: Completion Gates
+
+A change request is not reported done until:
+- something actually changed (a file write or a mutating command);
+- a test the request asked for exists in a test file;
+- the project's own build and test commands have run: the end-to-end check forces the ones the request names or implies (`go build ./... && make test`, `npm run build`, …), and the Verifier builds the changed file types (`go build ./... && go test ./...`, `npx tsc --noEmit`, `npm run build`), not a file read;
+- the Verifier confirmed the changed files;
+- the answer claims no change that no step made, and names no path that no tool output shows.
+
+When a gate fails, the answer says `Completion check: NOT met` and what is missing, and the run status is `incomplete` or `unverified`.
 
 ---
 
@@ -398,6 +442,9 @@ To conserve precious VRAM and compute tokens:
 2. **One Tool at a Time**: Small models struggle with multi-tool calling. The prompt commands: *"Call one tool at a time. Await the output before proceeding."*
 3. **No Hallucinated Knowledge**: *"ALWAYS inspect files using tools. NEVER assume or guess file contents."*
 4. **Stripping Whitespace & Fences**: Prompts pass through `textutil.CompactWhitespace` to remove unnecessary carriage returns and repeated spaces.
+5. **Observable `done_when`**: *"done_when is what that step's own output must show (a command's output line, the file's new content, an HTTP status), never just 'done'."* Go checks it after the step.
+6. **Rules Never Add Work**: *"Repo rules (AGENTS.md, README) say how to work; they never add work the request does not ask for. Do not commit, push, tag, or open a pull request unless the request asks."*
+7. **Show, Don't Ask the Model to Remember**: an edit step gets the file's current content, and a fix step gets the exact error and the lines it names as `failure_evidence`. Small models invent `old_text` and file paths when they have to recall them.
 
 ### 7.2 Micro-Task System Prompt Template
 
@@ -414,6 +461,7 @@ Prerequisite Findings:
 - [t1] (Read router): Located router definition in cmd/api/router.go at line 42.
 
 Current Micro-Task [t2]: Add GET /healthz route handler
+done_when: router.go registers /healthz and the file still compiles
 ```
 
 ---
@@ -424,16 +472,16 @@ Current Micro-Task [t2]: Add GET /healthz route handler
 
 ```
                             Run-Level Ledger
-                (MaxTotalTokens: default 32,768, ceiling 500,000)
+                (MaxTotalTokens: default 262,144)
                                     │
           ┌─────────────────────────┴─────────────────────────┐
           ▼                                                   ▼
    MaxMicroTasks                                     TaskContextTokens
-(default 24, max 64)                                (default 16,384, clamped)
+(default 40, max 80)                                (default 16,384, clamped)
                                                               │
                                                               ▼
                                                        MaxStepsPerTask
-                                                    (default 16, max 32)
+                                                    (default 16, max 48)
 ```
 
 ### 8.2 Safety & Sandboxing
@@ -441,7 +489,9 @@ Current Micro-Task [t2]: Add GET /healthz route handler
 1. **Path Traversal Shield**: All paths resolve via `filepath.Abs` and `filepath.Rel` against the workspace canonical path. Attempts to traverse outside (`../../etc/passwd`) immediately return `path escapes workspace root`.
 2. **Symlink Defense**: Symlinks are evaluated at every path segment. If any parent directory or file is a symlink, operations are aborted to prevent symlink race escapes.
 3. **Read-Only Mode**: When `AllowWrite = false`, write and edit tools (`write_file`, `edit_file`, `append_file`, `delete_file`) are completely omitted from the tool registry. The LLM is never presented with write options.
-4. **Loopback LLM Guard**: By default, the LLM endpoint must resolve to `127.0.0.1` or `localhost`. External URLs require explicit opt-in via `--allow-remote` or `MINIG_ALLOW_REMOTE=true`.
+4. **Loopback LLM Guard**: By default, the LLM endpoint must resolve to `127.0.0.1` or `localhost`. External URLs require explicit opt-in via `--allow-remote` or `MINIG_ALLOW_REMOTE_LLM=true`.
+5. **No Unasked Publishing**: Commit, push, tag, deploy, and pull-request steps are removed from every plan unless the user's request asks for them.
+6. **No Footprint When Read-Only**: `.minig/` (history, active task, checkpoint) is written only when writes are enabled in `local` mode.
 
 ---
 
@@ -497,10 +547,10 @@ The engine automatically:
 | `--mcp` | none | MCP server spec as `name='command args...'` (repeatable) |
 | `--serve` | `false` | Run as an HTTP REST & SSE API server |
 | `--port` | `8080` | Port for the HTTP API server |
-| `--max-tasks` | `24` | Maximum micro-tasks per run (1–64) |
-| `--max-steps` | `16` | Maximum tool-call reasoning steps per micro-task |
+| `--max-tasks` | `40` | Maximum micro-tasks per run, including fix and verify steps (1–80) |
+| `--max-steps` | `16` | Maximum tool-call reasoning steps per micro-task (1–48) |
 | `--ctx-tokens` | `16384` | Max context tokens per isolated task |
-| `--total-tokens` | `32768` | Total token budget across the entire run |
+| `--total-tokens` | `262144` | Total token budget across the entire run |
 | `--json` | `false` | Emit structured JSON output on stdout |
 | `--quiet` | `false` | Suppress stderr progress events |
 | `--allow-remote` | `false` | Permit non-loopback LLM server addresses |
@@ -509,7 +559,9 @@ The engine automatically:
 ### 10.2 Environment Variables
 
 All flags can be configured via environment variables:
-`MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`.
+`MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_RETRIES`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`.
+
+Agent behavior and debugging: `MINIG_WEB_SEARCH=off` (no web search, including the error lookup before planning), `MINIG_SEARCH_URL` (SearXNG instead of DuckDuckGo), `MINIG_DEBUG_PLAN=1` (raw plans and step verdicts), `MINIG_DEBUG_WORKER=1` (worker replies) or `=2` (replies and prompts).
 
 ---
 

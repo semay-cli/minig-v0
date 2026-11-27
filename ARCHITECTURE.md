@@ -16,17 +16,32 @@ minig-v0/
 ├── internal/
 │   ├── agent/               # Agent orchestration & DAG execution engine
 │   │   ├── engine.go        # Main execution loop, synthesis, error diagnostics
-│   │   ├── planner.go       # Schema-less decomposition & Kahn's DAG topo-sort
+│   │   ├── session.go       # Stage 0: history.json, continue/related/new routing, /compact
+│   │   ├── agentmd.go       # /agentmd: repo facts → grounded AGENTS.md
+│   │   ├── evidence.go      # Stage 1: EVIDENCE_SUMMARY before planning
+│   │   ├── planner.go       # Stage 2: schema-less planning, plan corrections, Kahn's topo-sort
+│   │   ├── stages.go        # Fixed prompt, re-planning, end-to-end verify step, long-request ingestion
+│   │   ├── stepcheck.go     # Stage 3: done_when checks, edit guard, fix-then-retry, completion gates
+│   │   ├── state.go         # Per-step prompt (renderTaskPrompt), answer contract
+│   │   ├── verify.go        # Verifier: check selection, judge, one patch round
+│   │   ├── resume.go        # .minig/state.json checkpoint
+│   │   ├── author*.go       # UI build loop from an OpenAPI spec (milestones, file authoring, typecheck gates)
+│   │   ├── continue.go      # Saved-plan continuation, ResolveWorkspace, run-until-done passes
 │   │   ├── types.go         # MicroTask, TaskResult, RunResult, Events
-│   │   └── engine_test.go   # Context isolation & DAG unit tests
+│   │   └── *_test.go        # Scripted-model tests for every stage
 │   ├── budget/              # Two-tier resource ledger
 │   │   ├── budget.go        # Ledger, TaskBudget, token & step counters
 │   │   └── budget_test.go   # Thread-safety and budget boundary tests
+│   ├── checkpoint/          # .minig/state.json schema
+│   ├── command/             # Slash commands (/help, /tools, /status, /plan, /verify, /resume, /clear, /agentmd, /compact)
+│   ├── acp/                 # Agent Client Protocol server for Zed, JetBrains, VS Code
+│   ├── mcpserver/           # Built-in tools served over MCP stdio
+│   ├── jsonschema/          # Subset of JSON Schema for structured_output
 │   ├── safety/              # Workspace sandbox & boundary containment
 │   │   ├── safety.go        # Canonical path resolution & symlink rejection
 │   │   └── safety_test.go   # Directory traversal and symlink attack tests
 │   ├── server/              # HTTP REST & SSE streaming server
-│   │   ├── server.go        # /v1/health, /v1/tools, /v1/run, /v1/run/stream
+│   │   ├── server.go        # /v1/health, /v1/tools, /v1/agent/run, /v1/agent/stream, /v1/triage, /v1/run aliases
 │   │   └── server_test.go   # REST and SSE streaming unit tests
 │   ├── tool/                # Tool abstraction layer & registry
 │   │   ├── tool.go          # Tool & Spec interfaces, execution registry
@@ -58,6 +73,15 @@ minig-v0/
 
 The `agent.Engine` coordinates 6 sequential stages to transform a high-level user goal into a verified solution while keeping memory consumption bounded for an 8 GB GPU.
 
+> **Current stage names.** The code now groups this work into four stages, described in [`docs/technical.md`](./docs/technical.md) §5.1:
+>
+> | Current stage | What it adds | Narrative stages below |
+> |---|---|---|
+> | **0. Commands & sessions** | `/agentmd`, `/compact`; `.minig/history.json`; continue / follow-up / new routing | before Stage 1 |
+> | **1. Evidence** | `EVIDENCE_SUMMARY`: prior context, `AGENTS.md`, code search, tests, entry points, web search for a quoted error | before Stage 2 |
+> | **2. Fixed prompt & plan** | restatement (`goal`, `type`, `done_when`, criteria), up to 3 steps per call, plan corrections (no unasked commits, edit tools, `done_when`) | Stages 2–3 |
+> | **3. Execute, verify, fix** | per-step `done_when` checks, edit guard, fix-then-retry with the real error, completion gates, Verifier | Stages 4–6 |
+
 ```
 Goal Ingestion ──► Stage 1: Budget Init ──► Stage 2: Schema-less Decompose
                                                          │
@@ -74,9 +98,9 @@ Final Answer  ◄── Stage 6: Synthesis    ◄── Stage 3: DAG Ordering (K
 
 1. **Goal Sanitization**: The user's input string is compacted using `textutil.CompactWhitespace`, stripping redundant line breaks and extra spaces to conserve tokens.
 2. **Resource Boundaries Allocation**: A thread-safe `budget.Ledger` is instantiated with hard constraints:
-   - `MaxTotalTokens`: Total token allowance across all tasks (default 32,768).
+   - `MaxTotalTokens`: Total token allowance across all tasks (default 262,144).
    - `MaxTaskContextTokens`: Context window allocated to any single micro-task (default 16,384, or clamped to 3,072–4,096 on small models).
-   - `MaxMicroTasks`: Ceiling on the number of decomposed steps (default 24).
+   - `MaxMicroTasks`: Ceiling on the number of steps, including fix, retry, and verify steps (default 40, max 80).
    - `MaxStepsPerTask`: Maximum reasoning/tool iterations within a single micro-task (default 16).
 3. **Workspace Initialization**: The canonical absolute path of the target directory is resolved. Symlinks at the workspace root are evaluated once and sealed.
 
@@ -96,6 +120,10 @@ A quantized 7B model degrades rapidly if forced to digest 20 tool schemas during
    - `extractJSONObject` uses a state machine to scan for balanced `{ ... }` brackets, completely ignoring surrounding commentary.
 4. **Resilient Fallback**:
    - If the local model fails to produce valid JSON, `minig` falls back to a single atomic task `t1` containing the entire goal and all available tools, ensuring the agent never crashes on planning.
+5. **Fixed Prompt and Evidence** (current code):
+   - The opening planner call also returns a `fixed` restatement of the request, and receives the `EVIDENCE_SUMMARY` and a project snapshot.
+   - The planner returns at most three steps per call (`maxSliceTasks`); the loop asks for the next slice when they are done.
+   - Go corrects the plan: unasked commit/push/deploy steps are dropped, edit steps get an edit tool, and vague `done_when` values are replaced.
 
 ---
 
@@ -178,6 +206,10 @@ When a tool fails, small models need actionable, immediate guidance:
 2. **Actionable Context Injection (`formatToolErrorDiagnostic`)**:
    - The tool execution error is formatted with a clear `RECOVERY GUIDANCE` block.
    - The local model reads this in its compact context and immediately executes the suggested recovery action on the next turn.
+3. **Step Checks and Fix-then-Retry (`stepcheck.go`, current code)**:
+   - For a change request, `checkStep` checks every finished step against its `done_when`: tool errors, an edit that no longer compiles or parses (`editGuard`), exit-0 build/test commands, and a judge call over the real output as the last resort.
+   - `fixAndRetry` turns a failed step with a real error into a fix step (exact error, file windows, the file to edit, a web search) followed by a rerun of the step with its last command, up to two rounds. A wrong `old_text` or a wrong command is retried with the file or the project's real commands instead.
+   - Only after that does `recoverFailedTask` split the step, and `replanRest` re-plan the remaining steps.
 
 ---
 
@@ -565,7 +597,7 @@ To alter the decomposition strategy (e.g., adding specialized Test-Driven Develo
    }
    ```
 2. **Dynamic Task Insertion / Self-Healing Pipeline**:
-   In `internal/agent/engine.go`, you can evaluate the output of verification tasks:
+   The real implementation is `fixAndRetry` in `internal/agent/stepcheck.go`, called from the task loop in `engine.go`; it inserts a fix step and a retry after the failed step with `insertTasks`. The sketch below shows the idea:
    ```go
    if task.IsVerification && strings.Contains(res.Output, "FAIL") {
        // Dynamically insert an error-repair task into the execution list!

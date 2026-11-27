@@ -12,13 +12,15 @@ Read in this order. Each step is one package and answers one question.
 
 1. `cmd/minig/main.go` — which command was typed, and which objects get built before any model call.
 2. `internal/config/config.go` — which knobs exist and which values are illegal.
-3. `internal/agent/types.go`, then `engine.go`, then `planner.go` — the only place a goal becomes tool calls and a final answer.
-4. `internal/tool/tool.go` — the `Tool` interface and the registry that times out and truncates every call.
-5. `internal/tool/builtin/builtin.go` — `RegisterHeadless` and `RegisterAll`, the switch between “no project” and “this checkout”.
-6. `internal/llm/llm.go` and `internal/llm/llamacpp/client.go` — the HTTP contract with `llama-server`.
-7. `internal/server/server.go` — one HTTP request becomes one `Engine.RunWithConfig`.
-8. `internal/acp/server.go` and `internal/mcpserver/server.go` — the two stdin/stdout protocols.
-9. `internal/safety/safety.go` and `sandbox.go` — path containment and `/tmp/minig-run-<id>`.
+3. `internal/command/command.go` — slash commands: which ones Go answers and which ones go to the engine.
+4. `internal/agent/types.go`, then `engine.go`, then `planner.go` — the only place a goal becomes tool calls and a final answer.
+5. `internal/agent/session.go`, `evidence.go`, `stages.go`, `stepcheck.go` — the four run stages: session routing, evidence, the fixed prompt, and step verification with the fix loop (section 5.1).
+6. `internal/tool/tool.go` — the `Tool` interface and the registry that times out and truncates every call.
+7. `internal/tool/builtin/builtin.go` — `RegisterHeadless` and `RegisterAll`, the switch between “no project” and “this checkout”.
+8. `internal/llm/llm.go` and `internal/llm/llamacpp/client.go` — the HTTP contract with `llama-server`.
+9. `internal/server/server.go` — one HTTP request becomes one `Engine.RunWithConfig`.
+10. `internal/acp/server.go` and `internal/mcpserver/server.go` — the two stdin/stdout protocols.
+11. `internal/safety/safety.go` and `sandbox.go` — path containment and `/tmp/minig-run-<id>`.
 
 Tests sit next to the file they lock down. When a comment and a test disagree, trust the test and the function it calls.
 
@@ -26,13 +28,16 @@ Dependency direction is one way:
 
 ```text
 cmd/minig
-  → acp, mcpserver, server, agent, config, llm/llamacpp, tool, tool/builtin, tool/mcp, safety, ui
+  → acp, command, mcpserver, server, agent, config, llm/llamacpp, tool, tool/builtin, tool/mcp, safety, ui
 
 server, acp
-  → agent, config, llm, tool, tool/builtin, safety
+  → agent, command, config, llm, tool, tool/builtin, safety
+
+command
+  → checkpoint
 
 agent
-  → budget, config, jsonschema, llm, textutil, tool, tool/builtin
+  → budget, checkpoint, config, jsonschema, llm, textutil, tool, tool/builtin
 
 tool/builtin
   → safety, textutil, tool
@@ -44,7 +49,7 @@ llm/llamacpp
   → llm, textutil
 ```
 
-`agent` imports `tool/builtin` only for `CompressLogs`, `WithRunContextData`, and the IDE delegate context key. New agent logic should stay on the `tool.Tool` interface. Do not import `server`, `acp`, or `cmd` from `internal/`.
+`agent` imports `tool/builtin` for context helpers (`CompressLogs`, `WithRunContextData`, the scratchpad session key, the IDE delegate key, `WebSearch` for evidence). New agent logic should stay on the `tool.Tool` interface. Do not import `server`, `acp`, or `cmd` from `internal/`.
 
 ---
 
@@ -54,8 +59,10 @@ llm/llamacpp
 minig-v0/
 ├── cmd/minig/                 # process entry: main.go, CLI tests, dual-mode tests
 ├── internal/
-│   ├── agent/                 # plan → DAG → isolated tasks → synthesis
+│   ├── agent/                 # route → evidence → plan → isolated, verified tasks → synthesis
 │   ├── budget/                # run-wide token ledger and per-task step counter
+│   ├── checkpoint/            # .minig/state.json (goal hash, milestones, last verdict)
+│   ├── command/               # slash commands (/help … /agentmd, /compact)
 │   ├── config/                # defaults, file, environment, Validate
 │   ├── jsonschema/            # subset of JSON Schema used on structured_output
 │   ├── llm/                   # Provider, Message, ToolCall; mock.go for tests
@@ -70,11 +77,12 @@ minig-v0/
 │   │   ├── builtin/           # in-process tools
 │   │   └── mcp/               # MCP client (minig launches an external server)
 │   └── ui/                    # stderr progress and stdout answer / JSON
-├── docs/                      # this file, agent-guide.md, ide-setup.md
+├── docs/                      # this file, agent-guide.md, ide-setup.md, inside-the-hood.md
 ├── examples/python_sre_client.py
 ├── configs/ide/               # Zed, JetBrains, VS Code fragments
 ├── AGENT.md                   # prompt and safety design notes
 ├── ARCHITECTURE.md            # earlier stage write-up; this file is the current map
+├── summary.md                 # one-page technical specification
 └── Makefile
 ```
 
@@ -82,7 +90,9 @@ minig-v0/
 |---|---|---|
 | `main` | flag parse, signal context, which registry to build, process lifetime | task loop, tool implementations |
 | `config` | bounds and URL shape | reading files inside a workspace |
-| `agent` | planning, task isolation, retries, schema retry, events | HTTP, stdin framing |
+| `agent` | session routing, evidence, planning, task isolation, step checks, fix loop, completion gates, events | HTTP, stdin framing |
+| `command` | slash-command names, help text, the static answers, which commands need the engine | running the model |
+| `checkpoint` | the `.minig/state.json` schema and its load/save | deciding what is pending |
 | `budget` | counters and the errors the loop treats as fatal | pricing or GPU memory |
 | `llm` | chat request/response types | which model binary is installed |
 | `llamacpp` | wire format, bearer header, textual tool-call fallback | the agent loop |
@@ -111,6 +121,7 @@ minig-v0/
 4. Adjust mode:
    - `serve` with no `--workspace`, no `--workspace-mode`, and no `MINIG_WORKSPACE_MODE` forces `workspace_mode=none` and clears the workspace root.
    - `acp` and `mcp` turn writes on unless `--write` was passed or `MINIG_ALLOW_WRITE` is set.
+   - A one-shot goal in `local` mode with no `--workspace` and no `MINIG_WORKSPACE` goes through `agent.ResolveWorkspace`: a directory named in the prompt wins, then the nearest folder holding `.minig/plan.json` (the current folder, a parent, or a subfolder). Otherwise it stays in the current folder.
 5. `cfg.Validate()`.
 6. Dispatch.
 
@@ -120,8 +131,11 @@ argv
   ├─ acp  → llamacpp client → acp.Server.Serve
   ├─ --health → client.CheckHealth, print, exit
   ├─ serve or --serve → buildToolRegistry(forServe=true) → HTTP server until ctx cancel
-  └─ goal text → buildToolRegistry → agent.Engine.Run → ui.Renderer
+  ├─ /command (static) → runSlash → command.Execute, no model call
+  └─ goal text or /agentmd, /compact → buildToolRegistry → agent.Engine.Run → ui.Renderer
 ```
+
+`command.IsSlash(text) && !command.NeedsEngine(text)` is the split. `/help`, `/tools`, `/status`, `/clear`, `/plan`, `/verify`, and `/resume` are answered in Go from the registry and `.minig/state.json`. `/agentmd` and `/compact` are marked `engine: true`, so they go to `Engine.Run` like a goal, and `engineCommand` in `session.go` picks them up there. ACP uses the same split per prompt and advertises every command through `command.Advertised()` in `availableCommands`.
 
 `buildToolRegistry`:
 
@@ -137,7 +151,7 @@ The HTTP server listens on `net.JoinHostPort(host, port)`. Shutdown on context c
 
 ## 4. Configuration logic
 
-`config.Default` sets the conservative numbers (16 task steps, 24 tasks, 16384 task tokens, 32768 run tokens, 8 KiB tool output, 45s model timeout, 10s tool timeout, temperature 0.1, two retries, writes off, loopback model URL only).
+`config.Default` sets the numbers (16 task steps, 40 tasks, 16384 task tokens, 262144 run tokens, 8 KiB tool output, 45s model timeout, 10s tool timeout, temperature 0.1, two retries, writes off, loopback model URL only, `MaxAuthorPasses` 0 = keep going until done or cancelled).
 
 `LoadFromEnv` overlays three layers, later winning:
 
@@ -149,7 +163,7 @@ The HTTP server listens on `net.JoinHostPort(host, port)`. Shutdown on context c
 
 - Model URL must be `http` or `https`, with a host, and with no userinfo, query, or fragment. Non-loopback hosts fail until `AllowRemoteLLM` is true. Per-request overrides in the HTTP server call `llamacpp.NewClientWithAuth(..., allowRemote=true)` so a caller can name a remote llama.cpp without flipping the process flag.
 - `workspace_mode` is `local`, `none`, or `ephemeral`. `none` may have an empty root. The other modes require a directory that `filepath.Abs` can resolve.
-- Numeric bounds are hard: tasks 1–64, steps 1–16, tool output 256–1 MiB, temperature 0–2, retries 0–5, optional `max_completion_tokens` 16–4096 when set.
+- Numeric bounds are hard: tasks 1–80, steps 1–48, task tokens at least 256, run tokens at least the task tokens, tool output 256–1 MiB, temperature 0–2, retries 0–5, optional `max_completion_tokens` 16–4096 when set.
 
 Do not bypass `Validate` to “just try” a request. The HTTP layer turns a validation error into HTTP 400.
 
@@ -161,35 +175,124 @@ Do not bypass `Validate` to “just try” a request. The HTTP layer turns a val
 
 ### 5.1 `Run`
 
+A run has four stages. Go stores state, runs commands, and decides pass or fail; the model restates the request, plans, and writes the code.
+
 ```text
 goal
   → textutil.CompactWhitespace          empty goal is an error
+  → WithBoard, scratchpad session, withSession, requestKey (the raw request for later checks)
   → budget.NewLedger
-  → WithBoard                           in-memory plan/think notes for this run
-  → Engine.decompose                    one model call, no tool schemas
-        splitAtomic                     more than one tool becomes a chain of one-tool steps
-  → event plan_ready
-  → for task in topological order (the slice can grow):
-        ledger.StartTask
-        event task_start
-        executeMicroTask                fresh state prompt, one bound schema
-        event task_done
-        if status is failed and depth is 0:
-            recoverFailedTask           bind the named tool, or split into ≤3 steps once
-  → if one task: its output is the answer
-  → else: event synthesizing, Engine.synthesize
-        if synthesis cannot fit the budget: assembleFallbackAnswer (no model call)
+  STAGE 0 — commands and routing
+  → engineCommand                       /agentmd → agentMDCommand, /compact → compactCommand
+  → continuation / wantsAuthorLoop      saved UI build plan → runAuthorUntilDone (author.go)
+  → routeSession                        continue | related | new, recorded in .minig/history.json
+  → continue:  resumeTasks              first step not done; finished steps are prior results
+     replay:   milestoneReplay          "rerun the last N milestones of <file>" → locked task list
+     otherwise:
+       ingest / workingGoal             a request over 800 chars is read part by part
+  STAGE 1 — evidence
+       gatherEvidence                   COMPACT_CONTEXT, AGENTS.md or README, code search,
+                                        related tests, entry points, web search for a quoted error
+  STAGE 2 — fixed prompt and micro-tasks
+       planFirst                        one call: "fixed" restatement + up to 3 tasks
+         splitAtomic, dropUnaskedWork, bindEditTools, defaultDoneWhen, orderDAG
+       imperativeChange                 "fix/add/change…" wording forces type=coding
+       writeActiveTask                  .minig/active_task.md
+  STAGE 3 — execute, verify, fix
+  → for task in order (the slice grows):
+        tracker.sync                    history updated before every step
+        ledger.StartTask                step limit → stop and report, not an error
+        executeMicroTask                fresh state prompt, one bound schema, file view for edits
+        checkStep                       done_when check (change requests only)
+        fixAndRetry                     real error → fix step + rerun of the step (≤2 rounds)
+        recoverFailedTask               bind the named tool, or split into ≤3 steps once
+        replanRest                      re-plan the remaining steps (≤3 per run)
+        followUpTasks, DocRemainder     planned commands, remaining document pages
+        next slice                      planTasks when the planner said more
+        verifyTask                      end-to-end check; checkCommands forced when the request implies them
+        completion check                requiredEvidence, noChangeGap, noTestGap, outcomeGap
+  → verifyAndPatch                      only when files changed (verify.go)
+  → saveCheckpoint, tracker.finish      .minig/state.json, .minig/history.json
+  → one task: its output is the answer; else synthesize (or assembleFallbackAnswer)
+  → status gates                        unverified | incomplete when a check failed
 ```
+
+`maxSliceTasks` is 3: the planner plans the next three actions, and the loop asks for more when the last one finishes. A run ends when the planner has nothing more, the completion check passes, or the step limit (`MaxMicroTasks`) is reached. The step limit marks the run `incomplete` with the step it stopped before.
+
+### 5.1.1 Stage 0: sessions (`session.go`, `command.go`)
+
+`.minig/history.json` is a `taskHistory`: the active task id, the last session `COMPACT_CONTEXT`, and up to 40 `TaskRecord`s. Each record holds the request, the fixed prompt, the brief, every step (`goal`, `done_when`, tools, `done|failed|pending`, result), files changed, decisions, open issues, the answer, and related task ids. `taskTracker.sync` rewrites it before every step, and `finish` records the status and open issues. It is written only when `checkpointEnabled()` is true: `AllowWrite`, `local` mode, and a workspace root. A read-only CLI run never creates `.minig/`.
+
+`routeSession` decides the route without a model call where it can:
+
+| Route | When | What happens |
+|---|---|---|
+| `continue` | `continuePrompt` matches (`continue`, `keep going`, `next`, `resume`…) and an unfinished task exists | The task is reactivated. `resumeTasks` returns its pending steps; finished steps become prior results marked `met (earlier run)`. With no pending steps the planner is asked to finish the task's open issues. |
+| `related` | The prompt names a file an earlier task changed (`fileOverlap`), or back-referencing wording (`refersBack`) or shared keywords (`wordOverlap`) that the model confirms (`relateSystemPrompt`) | A new task record, with `COMPACT_CONTEXT` of up to three related tasks passed to evidence gathering. |
+| `new` | Anything else | A fresh task. No model call. |
+
+History is one file per project. ACP passes its session id: `continue` prefers that chat's unfinished task and falls back to the latest unfinished task among the last six, and `/compact` summarizes that chat's tasks (or the last eight when it has none). A CLI run has no session id, so it sees the whole project history.
+
+`compactContext` renders tasks, changed files, decisions, and open issues deterministically. Over 2400 bytes, the model compresses it (`compressSystemPrompt`), and the result is rejected if it names a path the records do not. `/compact` writes it to `.minig/compact_context.md` and stores it in the history.
+
+`/agentmd` (`agentmd.go`) collects `repoFacts`: layout, languages, `package.json` scripts, `go.mod`, other manifests, Makefile targets, compose services, Dockerfile, configs, CI `run:` lines, test layout, README/CONTRIBUTING heads, commit subjects, `.env.example` keys. The model writes `AGENTS.md` from those facts (or updates the existing one). `ungrounded` lists every backticked command whose runner is not in the facts and every path that does not exist; one repair call gets that list, and anything still ungrounded is removed by `dropUngrounded`. The file is written through the registry's `write_file`, so ACP shows it as an editor write. With writes off, the content is returned instead.
+
+### 5.1.2 Stage 1: evidence (`evidence.go`)
+
+`gatherEvidence` builds `EVIDENCE_SUMMARY` (at most 4200 bytes) for the planner and for `.minig/active_task.md`:
+
+- the related `COMPACT_CONTEXT` from routing;
+- repo conventions: `AGENTS.md`, else the head of the README;
+- `searchTerms` from the request (identifiers weigh more than words, stop words dropped) and `searchCodebase` hits, scored +6 for a file-name match, +3 for a definition, +1 for a mention; `.git`, `node_modules`, `vendor`, build output, and non-text files are skipped;
+- `relatedTests` next to the hit files, and `entryPoints`;
+- `quotedError`: a program error quoted in the request (`codeError`), cut at the sentence end and looked up with `builtin.WebSearch` (`webLookup`, replaced in tests).
+
+`ev.Files()` is also added to the working goal ("Relevant files found before planning") and passed to `replanRest`.
+
+### 5.1.3 Stage 3: step checks and the fix loop (`stepcheck.go`)
+
+`verifySteps` is true when the fixed prompt is actionable and `changeRequest` matches the user's own words. Questions are never step-checked. For a change request, `checkStep` runs after every step except verify and document steps, in this order:
+
+1. A step whose goal is to reproduce a failure is met when its output shows an error.
+2. A failed step that says the change is "already present" is judged against the file content, not failed outright.
+3. `stepFailure`: the last tool call failed, an action step ran no tool, or a runtime claim is backed only by static build output.
+4. `editGuard`: an edited `.go` file must pass `go test -run '^$'` on its package, `.json` must parse, `.py` must pass `py_compile` (90s timeout each).
+5. Only build/test commands that exited 0 and a `done_when` that claims success (`passes`, `succeeds`, `green`…) → met.
+6. Only exit-0 terminal output and a success claim with no content claim → met.
+7. Otherwise the judge (`stepCheckSystemPrompt`) reads the tool outputs and `done_when`, and returns met or not met with a reason.
+
+A failed step goes to `fixAndRetry` when writes are on, it is not a verify or fix step, `fixable(res)` finds a real error signal (a tool error or an error line, not only a judge verdict), and `FixRound < maxFixRounds` (2):
+
+- **Command misuse** (missing path, script, or make target): the step is retried with `checkCommands`, the project's real build and test commands.
+- **Tool misuse** (`old_text` not found and similar): the step is retried with the evidence, including the file as it is now.
+- **Anything else:** a fix step whose `Context` is `failureReport` (the exact error line from `failureLine`, windows of the files the error names, the current content of the file to edit, and a web search for the error), then a rerun of the failed step with `ForceCommand` set to its last command.
+
+After two rounds the loop falls through to `recoverFailedTask` and `replanRest`. A fix step is never itself split or re-planned, so its retry is not dropped.
+
+The completion check refuses to call a change request done when:
+
+- `madeChange` is false (`changedPaths` is empty and no mutating command ran): gap `noChangeGap`, and the fallback step edits the evidence files;
+- the request asks for a test (`asksForTest`) and no test file changed: gap `noTestGap`, naming the related tests;
+- `verifyTask` is held back until both of those are satisfied;
+- the synthesized answer claims a change no step made (`unbackedClaims`) or names a path no tool output shows (`ungroundedPaths`).
+
+A stale `noChangeGap` or `noTestGap` is cleared when a later step did that work.
 
 `RunWithConfig` is the HTTP and schema entry. It appends `context_data` to the goal text, stores that JSON on the context with `builtin.WithRunContextData` (so `sandbox_python` can write `context.json`), and if `allowed_tools` is non-empty replaces the registry with `Registry.Subset`. After `Run`, it concatenates each task’s `ToolTrace` and, when `response_schema` is set, calls `enforceSchema`.
 
 ### 5.2 Planning (`planner.go`)
 
-`decompose` sends tool names and a one-line description, not JSON schemas. The model must return one tool per task:
+Every planner call goes through `planWith`. It sends tool names and a one-line description, not JSON schemas, plus the live budget header (`[RUNTIME: tasks_remaining=X/40 | tokens_remaining=…]`) and the working directory. The opening call of a run is `planFirst`: the same call also returns the fixed prompt (`stage1`), gets a project snapshot, and gets `EVIDENCE_SUMMARY`. The model must return one tool per task:
 
 ```json
-{"tasks":[{"id":"t1","goal":"Read main.go","done_when":"the relevant lines are known","depends_on":[],"tools":["read_range"]}]}
+{"fixed":{"goal":"…","type":"coding","done_when":"…","success_criteria":[],"constraints":[],"missing":[]},
+ "more":true,
+ "tasks":[{"id":"t1","goal":"Read main.go","done_when":"the lines around handleRun are shown","depends_on":[],"tools":["read_range"]}]}
 ```
+
+`FixedPrompt` (`stages.go`) is that restatement: goal, type, `done_when`, success criteria, constraints, and missing information with the assumption made. `Brief` turns it into the working goal for every later prompt, and `Summary` is the `understood as …` line the user sees. `Actionable()` is false for a question or research type, which switches off step checks and the end-to-end verify step.
+
+The system prompt also says: repo rules (AGENTS.md, README) say how to work but never add work; no commit, push, tag, or pull request unless asked; each task names its exact target and an observable `done_when`; prefer files from `EVIDENCE_SUMMARY`.
 
 The request sets `response_format` to `{"type":"json_object"}`. If llama.cpp returns HTTP 400, `llamacpp.Client.Chat` retries that call once with the field removed.
 
@@ -197,13 +300,24 @@ The request sets `response_format` to `{"type":"json_object"}`. If llama.cpp ret
 
 `splitAtomic` runs before `orderDAG`. A task with two or three tools becomes that many steps, each with one tool. Later siblings depend on the previous sibling. A task that depended on the original id is pointed at the last sibling. More than three tools on one planned task are truncated to three before the split.
 
+Then Go corrects the plan without another model call:
+
+- `dropUnaskedWork` removes steps whose action is to commit, push, tag, publish, deploy, or open a pull request (`publishStep`, anchored at the start of the step or a literal `git commit|push|tag`) unless the raw request (`requestKey`) mentions one of those (`publishAsked`). If that empties the plan, the fallback slice is used.
+- `bindEditTools` rebinds a step whose goal edits a named file but whose tools cannot edit to `edit_file` and `write_file` (`write_file` first when the goal starts with create or write).
+- `defaultDoneWhen` replaces an empty or vague `done_when` ("done", "complete") with what the bound tool's output shows, such as `the command exits 0 and its output shows the expected result` for `workspace_terminal`.
+- `freshTasks` drops planned steps that repeat a finished one, including a reread (`rereads`) of a file whose content is already in hand and has not changed.
+
 `orderDAG` is Kahn’s algorithm: in-degree from `depends_on`, queue of zeros, emit, decrement. If the emitted count is not the task count, the error is `micro-task plan contains a dependency cycle`.
 
 If parsing fails, the fallback is a single task `t1` with an empty tool list. No schemas are loaded. The model can answer in prose, or return `status=failed` with `artifact` set to a tool name so `recoverFailedTask` binds that tool on the next step.
 
 ### 5.3 One micro-task (`executeMicroTask`)
 
-`renderTaskPrompt` rebuilds the user message every turn from `state.go`. It contains `current_goal`, `active_task`, `done_when`, `bound_tools`, one-line `completed_steps`, `relevant_artifacts` for direct dependencies, `last_observation`, and `available_tools_summary` (name plus 80 characters of description). It does not replay prior assistant or tool messages.
+`renderTaskPrompt` rebuilds the user message every turn from `state.go`. It contains `current_goal`, `active_task`, `done_when`, `bound_tools`, one-line `completed_steps`, `relevant_artifacts` for direct dependencies, `failure_evidence` (the task's `Context`, set on fix steps and retries), `last_observation`, and `available_tools_summary` (name plus 80 characters of description). It does not replay prior assistant or tool messages.
+
+A step bound to an edit tool also gets `editTargets`: the current content of up to two files named in its goal, wrapped in `<<<` `>>>`, or a window around the relevant lines when a file is over 6000 bytes. The model copies `old_text` from that view instead of inventing it. `read_range` and `edit_file` accept a path that is missing leading directories when exactly one file in the workspace ends with it (`uniqueSuffixFile`).
+
+`MINIG_DEBUG_WORKER=1` prints each worker reply to stderr, and `=2` also prints the prompt. `MINIG_DEBUG_PLAN=1` prints raw plans and judge verdicts.
 
 `boundToolNames` caps the task at three tools. `Registry.Specs` is called with that slice. An empty slice sends no schemas. `nil` still means “all tools” inside `Specs`, so the engine never passes `nil`.
 
@@ -231,7 +345,9 @@ Failure handling inside the task, before the text is shown to the model:
 
 ### 5.4 Synthesis and schema
 
-`synthesize` sends the goal plus each task’s short output. If token counting fails, the remaining budget cannot hold the prompt, or the completion would be under 64 tokens, `assembleFallbackAnswer` joins the task outputs with no model call. A single-task run never synthesizes.
+`synthesize` sends the goal plus each task’s short output with its status and check (`[t3] (failed; done_when not met: …)`). When the completion check found a gap, the goal carries `Completion check: NOT met. Missing: …`, and the prompt tells the model that a step marked not met did not achieve its goal. If token counting fails, the remaining budget cannot hold the prompt, or the completion would be under 64 tokens, `assembleFallbackAnswer` joins the task outputs with no model call. A single-task run never synthesizes. `withStages` appends the fixed prompt and any open gap to the answer, so a run that did not finish says what is missing.
+
+`RunResult.Status` is `completed`, `incomplete` (the last step failed, a gap is open, more work was planned, the answer defers work, or it names an ungrounded path or an unbacked claim), `unverified` (the Verifier did not confirm a change), or `failed` (a milestone replay whose file has no milestones).
 
 `enforceSchema` (`jsonschema.Validate`):
 
@@ -453,17 +569,23 @@ There is no third-party test framework. Use the standard `testing` package and `
 | ACP initialize → session/new → session/prompt and `fs/read_text_file` | `cmd/minig/dualmode_test.go` | IDE delegation |
 | `minig mcp` tools/list and tools/call | `cmd/minig/dualmode_test.go` | MCP schemas for every built-in headless and workspace tool |
 | DAG cycle, context isolation, schema enforcement | `internal/agent/engine_test.go` | planner and `RunWithConfig` |
+| Fixed prompt, re-planning, verify step, ingestion | `internal/agent/stages_test.go` | stage-1 restatement and the end-to-end check |
+| Continue/related/new routing, `/compact`, `/agentmd` grounding, evidence, `checkStep`, `fixAndRetry`, edit file view, misuse retries, completion gates, unasked commits dropped, `editGuard` | `internal/agent/session_test.go` | stages 0–3 with scripted model replies |
+| Verifier check selection and header | `internal/agent/verify_test.go` | `verifyPlan`, `tasks_remaining=40/40` |
+| Author loop, build checks, autofix, resume, replay | `internal/agent/author_test.go`, `buildloop_test.go`, `autofix_test.go`, `continue_test.go`, `replay_test.go` | the UI build path |
+| Slash commands | `internal/command/command_test.go`, `state_test.go`, `command_engine_test.go` | static answers and which commands go to the engine |
 | Path escape and symlink | `internal/safety/safety_test.go` | workspace jail |
 | Sandbox cleanup | `internal/safety/sandbox_test.go` | temp dir removal |
 | Registry allowlist and truncation | `internal/tool/tool_test.go` | `Execute` rules |
 | File tools and edit diagnostics | `internal/tool/builtin/builtin_test.go` | read-only vs write registration |
 | HTTP, logs, sandbox, alerts, headless names | `internal/tool/builtin/new_tools_test.go` | new tools |
+| Analysis tools, paths missing leading directories | `internal/tool/builtin/analysis_tools_test.go` | `git_insights`, `sql_analyze`, `log_analyze`, `uniqueSuffixFile` |
 | llama.cpp wire format and fallback parser | `internal/llm/llamacpp/client_test.go` | bearer header and `<tool_call>` |
 | Config bounds and env overlay | `internal/config/config_test.go` | `none` may omit the workspace |
 | REST and legacy SSE `done` | `internal/server/server_test.go` | `/v1/run` still returns `answer` |
 | External MCP client against a fake stdio server | `internal/tool/mcp/mcp_test.go` | handshake and `tools/call` |
 
-`llm.MockProvider` is the stand-in inside package tests. The CLI tests start `httptest.Server` and speak the real llama.cpp JSON because they go through `runIO`. When you change a response field, update both the mock-based test and the scripted HTTP test if both decode it.
+`llm.MockProvider` is the stand-in inside package tests. Its responses are consumed in order, so a test that adds a model call (a judge, a relation check, a fix step) must script that reply in the right place. `session_test.go` replaces `webLookup` with `noWeb` so no test opens a socket. The CLI tests start `httptest.Server` and speak the real llama.cpp JSON because they go through `runIO`. When you change a response field, update both the mock-based test and the scripted HTTP test if both decode it.
 
 `make build` writes `bin/minig` and also `/home/bushu/go/bin/minig`. The second path is this checkout’s install location. Change it if you are not that machine, or build with `go build -o bin/minig ./cmd/minig` and ignore the Makefile line.
 
@@ -512,6 +634,11 @@ Pull request contents that reviewers expect:
 - Sandbox directories use the `minig-run-` prefix and are removed on every return path, including tool errors (`defer Cleanup`).
 - ACP stdout is JSON-RPC only. Progress for humans goes to stderr, and `minig acp` does not use the terminal renderer.
 - `GET /v1/health` does not require `MINIG_API_KEY`.
+- `.minig/` (history, active task, state, compact context) is written only when `AllowWrite` is true in `local` mode. A read-only run leaves the project untouched.
+- A plan never gains a commit, push, tag, deploy, or pull-request step the request did not ask for, whatever `AGENTS.md` says.
+- A step of a change request is marked met only by a real observation (tool output, exit code, the file content), never by the model's own claim. The end-to-end check forces the build and test commands the request names or implies (`checkCommands`, grounded in the project's Makefile, scripts, and toolchains), and the Verifier builds the changed file types; neither is a file read.
+- A fix step is planned only from a real error signal. A judge verdict alone does not start a code change.
+- The final answer of a change request does not claim a change no step made (`unbackedClaims`).
 
 ---
 
@@ -534,7 +661,8 @@ Docs to touch together:
 |---|---|
 | Flag, env var, endpoint, workspace mode | `docs/agent-guide.md`, `README.md` |
 | IDE config shape | `docs/ide-setup.md`, `configs/ide/` |
-| Package boundaries or the run loop | this file |
+| Package boundaries or the run loop | this file, `docs/inside-the-hood.md`, `summary.md` |
+| Slash commands or `.minig/` files | `docs/agent-guide.md`, `README.md`, `summary.md` |
 | Prompt rules or safety story | `AGENT.md` |
 
 `ARCHITECTURE.md` is the earlier stage-by-stage narrative. Where it disagrees with this file or the code, the code and this file win. Update this file in the same change as a structural move so the reading order in section 1 stays true.

@@ -4,35 +4,48 @@ This document traces the full journey from a user prompt to a final answer, grou
 
 ---
 
-## The Six Stages (always the same, regardless of prompt complexity)
+## The Stages (always the same, regardless of prompt complexity)
 
 ```
 Your prompt
     │
     ▼
-1. BOOT         cmd/minig/main.go          Parse flags, load config, build tool registry
+BOOT          cmd/minig/main.go             Parse flags, load config, pick the workspace, build the tool registry
+    │                                       (/help, /tools, /status… are answered here with no model call)
+    ▼
+STAGE 0       internal/agent/session.go     /agentmd or /compact? Otherwise route the prompt:
+  ROUTE                                     continue (resume the first unfinished step) | follow-up | new
     │
     ▼
-2. PLAN         internal/agent/planner.go  LLM splits the goal into a DAG of micro-tasks
+STAGE 1       internal/agent/evidence.go    EVIDENCE_SUMMARY: prior context, AGENTS.md/README,
+  EVIDENCE                                  matching files and tests, entry points, web search for a quoted error
     │
     ▼
-3. EXECUTE      internal/agent/engine.go   Run each micro-task in its own isolated context
-    │   (loop)       ┌─────────────────────────────────────────────────────┐
-    │                │  a. Build a fresh prompt (no history carried over)   │
-    │                │  b. LLM picks one tool and calls it                  │
-    │                │  c. Tool runs, result becomes next observation        │
-    │                │  d. Repeat until LLM emits a JSON status object       │
-    │                └─────────────────────────────────────────────────────┘
+STAGE 2       internal/agent/planner.go     One LLM call: restate the request ("fixed" prompt), then plan
+  PLAN                                      the next ≤3 single-tool micro-tasks, each with a done_when
     │
     ▼
-4. BUDGET       internal/budget/budget.go  Hard-stop if tokens or steps are exhausted
+STAGE 3       internal/agent/engine.go      Run each micro-task in its own isolated context
+  EXECUTE        (loop)  ┌──────────────────────────────────────────────────────────┐
+  VERIFY                 │  a. Build a fresh prompt (no history carried over)       │
+  FIX                    │  b. LLM picks one tool and calls it                      │
+    │                    │  c. Tool runs, result becomes next observation           │
+    │                    │  d. Repeat until LLM emits a JSON status object          │
+    │                    │  e. Change requests: check done_when (stepcheck.go);     │
+    │                    │     a real error → fix step, then rerun the step         │
+    │                    └──────────────────────────────────────────────────────────┘
+    │                    then: next slice of steps, end-to-end verify, completion check, Verifier
+    ▼
+BUDGET        internal/budget/budget.go     Hard-stop if tokens or steps are exhausted (stop and report)
     │
     ▼
-5. SYNTHESIZE   internal/agent/engine.go   Combine all micro-task outputs into one answer
+SYNTHESIZE    internal/agent/engine.go      Combine the outputs; say what is NOT met
     │
     ▼
-6. RENDER       internal/ui/ui.go          Stream progress to stderr, final answer to stdout
+RENDER        internal/ui/ui.go             Stream progress to stderr, final answer to stdout
 ```
+
+With writes on, every stage also updates `.minig/history.json`, so the next prompt can say `continue`.
 
 ---
 
@@ -47,21 +60,33 @@ minig "How many Go source files are in this repo?"
 `main()` calls `run()`, which calls `runIO()`. It:
 
 1. Loads configuration from environment variables via `config.LoadFromEnv()`.
-2. Parses CLI flags. `--write` is not set, so write tools are withheld.
-3. Creates an `llama.cpp` HTTP client (`llamacpp.NewClientWithAuth`).
-4. Calls `buildToolRegistry(cfg, false)`. Because `--write` is absent, only read-only tools are registered: `list_dir`, `read_range`, `search_text`, `file_info`, `glob_files`, `web_fetch`, `session_scratchpad`, and others.
-5. Creates the `Engine` with this registry and an `Observer` (the terminal renderer).
+2. Parses CLI flags. `--write` is not set, so write tools are withheld, and nothing under `.minig/` will be written.
+3. The goal is not a slash command, and no `--workspace` was given, so `agent.ResolveWorkspace` picks the folder: a directory named in the prompt, else the nearest folder with a minig plan, else the current folder.
+4. Creates an `llama.cpp` HTTP client (`llamacpp.NewClientWithAuth`).
+5. Calls `buildToolRegistry(cfg, false)`. Because `--write` is absent, only read-only tools are registered: `list_dir`, `read_range`, `search_text`, `file_info`, `glob_files`, `web_fetch`, `session_scratchpad`, and others.
+6. Creates the `Engine` with this registry and an `Observer` (the terminal renderer).
 
-### Stage 2 — Plan (`internal/agent/planner.go → decompose`)
+### Stage 0 — Route (`internal/agent/session.go`)
 
-`engine.Run()` calls `decompose()`. The planner sends **two messages** to the LLM:
+The goal is not `/agentmd` or `/compact`. `e.history()` returns nil because writes are off, so there is nothing to continue and nothing to relate to: the route is `new`, and no model call was needed to decide it. The terminal prints `[plan] session: new task`.
 
-- **System**: "Split the goal into single-action tasks. Each task uses one tool. Return JSON only. Pick tool names only from this index: `list_dir: List files…`, `search_text: Search…`, …"
-- **User**: "Goal: How many Go source files are in this repo?"
+### Stage 1 — Evidence (`internal/agent/evidence.go`)
+
+`gatherEvidence` reads the repo rules (`AGENTS.md`, else the head of `README.md`), takes search terms from the goal ("Go", "source", "files"), and scans the workspace for matching file names, definitions, and mentions. There is no quoted error, so there is no web search. The result is the `EVIDENCE_SUMMARY` block, and the terminal prints a line such as `[plan] evidence: rules from README.md; 2 relevant file(s): …`.
+
+### Stage 2 — Plan (`internal/agent/planner.go → planFirst`)
+
+`engine.Run()` calls `planFirst()`. The planner sends **two messages** to the LLM:
+
+- **System**: the fixed-prompt instructions ("restate the request on its own terms…"), then "Plan only the next 3 actions. Each action is one tool call… Each task names its exact target… done_when is what that step's own output must show…", then the tool names.
+- **User**: the runtime header (`[RUNTIME: tasks_remaining=40/40 | tokens_remaining=262144/262144 | write=false]`), the working directory, a project snapshot, the `EVIDENCE_SUMMARY`, and `Goal: How many Go source files are in this repo?`
 
 The LLM returns something like:
 ```json
 {
+  "fixed": {"goal": "count the .go files in the repository", "type": "question",
+            "done_when": "the number of .go files is stated", "constraints": [], "missing": []},
+  "more": false,
   "tasks": [
     {
       "id": "t1",
@@ -74,9 +99,11 @@ The LLM returns something like:
 }
 ```
 
-`parsePlanJSON()` validates this: checks every tool name against the registry's `Names()`, deduplicates IDs, and strips unknown tools. `splitAtomic()` enforces that no task has more than 3 tools — here there is one, so nothing changes. `orderDAG()` runs a topological sort on the dependency graph (Kahn's algorithm). With a single node, it trivially returns `[t1]`.
+`parseFixedPrompt()` keeps the restatement, and the terminal prints `[plan] understood as (question): count the .go files … — done when …`. `parsePlanJSON()` validates the tasks: checks every tool name against the registry's `Names()`, deduplicates IDs, and strips unknown tools. `splitAtomic()` turns a task with several tools into a chain of one-tool steps — here there is one, so nothing changes. `dropUnaskedWork`, `bindEditTools`, and `defaultDoneWhen` have nothing to correct. `orderDAG()` runs a topological sort on the dependency graph (Kahn's algorithm). With a single node, it trivially returns `[t1]`.
 
-Token cost so far: ~400 prompt + ~50 completion.
+Because the type is `question`, this run is not step-checked and gets no end-to-end verify step: those apply to requests that change something.
+
+Token cost so far: a few thousand tokens, most of it the project snapshot and the evidence.
 
 ### Stage 3 — Execute (`internal/agent/engine.go → executeMicroTask`)
 
@@ -105,9 +132,9 @@ The engine emits `EventToolCall`, then calls `registry.Execute(ctx, ["list_dir"]
 
 `Registry.Execute()`:
 1. Checks "list_dir" is in the allowed set.
-2. Wraps the call in a `context.WithTimeout` (default 30s).
+2. Wraps the call in a `context.WithTimeout` (the tool timeout, default 10s).
 3. Calls `listDirTool.Execute()`, which calls `os.ReadDir`, filters `.git` and symlinks, and returns a sorted text list.
-4. Truncates to `maxOutputBytes` (default 128KB).
+4. Truncates to `maxOutputBytes` (default 8 KiB).
 
 The result (`README.md (4KB)\ncmd/\ninternal/\n...`) is emitted as `EventToolResult` and becomes `observation`.
 
@@ -120,23 +147,26 @@ The result (`README.md (4KB)\ncmd/\ninternal/\n...`) is emitted as `EventToolRes
 - `classifyAnswer()` parses this JSON, validates it against `taskContractSchema`, and returns `status="ok"`.
 - The loop exits. `TaskResult` is recorded.
 
-Since there is only one task, `engine.Run()` skips synthesis and returns the `TaskResult.Output` directly as the final answer.
+The planner said `more: false`, so the loop reaches the completion check. `requiredEvidence` finds nothing missing, and `outcomeGap` (one short model call) confirms the result answers the request. Since there is only one task, `engine.Run()` skips synthesis and returns the `TaskResult.Output` directly as the final answer.
 
 ### Stage 6 — Render
 
 The `ui.Renderer` prints:
 ```
+[plan] session: new task
+[plan] evidence: rules from README.md; …
+[plan] understood as (question): count the .go files in the repository — done when the number of .go files is stated
 [plan] decomposed into 1 micro-task(s)
 [1/1 t1] List all files in the workspace root
   -> tool list_dir({"path":"."})
-[1/1 t1] done (run tokens: 850, remaining: 31918)
+[1/1 t1] done (run tokens: …, remaining: …)
 ```
 Final answer to stdout:
 ```
 There are 23 Go source files across cmd/ and internal/.
 ```
 
-**Total LLM calls: 2** (1 planning + 1 worker step). **Total tokens: ~850.**
+**Total LLM calls: about 4** (1 planning call that also restates the request, 2 worker turns, 1 completion check). A real question run on a 9B model (the shipping fee for an order of exactly $50 in a small Go project) took 3 steps and 12,007 tokens, and answered `$0.00` from the code.
 
 ---
 
@@ -189,6 +219,16 @@ DIAGNOSTIC: similar content found near line 1 (whitespace mismatch suspected). I
 ```
 This becomes the `observation` for the next step. `formatToolErrorDiagnostic()` in `engine.go` wraps it in `RECOVERY GUIDANCE:`, the model calls `read_range`, sees the real text, and retries `edit_file` with the corrected `old_text`.
 
+### What Stage 3 adds to this run
+
+"Add a TODO comment" is worded as a change, so the run is step-checked (`verifySteps`):
+
+- **The edit step sees the file.** `editTargets` puts the current content of `internal/budget/budget.go` into t2's prompt, so the model copies `old_text` from the real file instead of recalling it.
+- **The edit is checked like an editor save.** After t2, `editGuard` runs `go test -run '^$'` on `./internal/budget`. If the comment broke the package (say, it landed inside a string), the step is marked `done_when not met: the edit broke the file: …` even though `edit_file` itself succeeded.
+- **A real error is fixed, then the step reruns.** That compile error is a real error signal, so `fixAndRetry` inserts a fix step (the exact error line, the lines it names, the file as it is now, and a web search), then reruns t2. At most two rounds.
+- **A wrong `old_text` is just retried.** If `edit_file` failed because `old_text` was not in the file, that is tool misuse: the step is retried with the file, and no fix step is planned.
+- **Done means changed and checked.** The end-to-end verify step forces the build and test commands the request names or implies (`checkCommands`: `make test` when the Makefile has a test target, else `go test ./...`). Because a `.go` file changed, the Verifier then runs `go build ./... && go test ./...`. The answer may not claim a change that no step made.
+
 ---
 
 ## Example 3 — The Full Complex Prompt
@@ -200,14 +240,26 @@ minig --write \
    responsive (mobile/tablet/laptop/desktop) using Tailwind, React Query, shadcn UI, Vite."
 ```
 
-This is where minig's architecture really earns its keep. Here is every stage in detail.
+> **Current routing.** A write-enabled request that asks to build a UI and names an OpenAPI URL now goes to the UI build loop (`wantsAuthorLoop` → `runAuthorUntilDone`, `internal/agent/author.go`), not to the generic micro-task loop. That loop:
+>
+> 1. downloads the spec to `spec/doc.json` with `curl`;
+> 2. analyzes it and asks the model for a milestone plan, saved in `.minig/plan.json`;
+> 3. for each milestone, has the model expand it into steps, write each file whole (with the API contracts and the exports of its dependencies), and run commands;
+> 4. gates each milestone with a TypeScript check, and has the model repair the files with errors;
+> 5. runs the release checks at the end.
+>
+> Each pass gets a fresh budget. Passes repeat until the plan is finished or you cancel (`session/cancel` in the IDE, Ctrl-C in the terminal); `MINIG_MAX_AUTHOR_PASSES` caps them. The prompts and replies are kept in `.minig/log/`.
+>
+> The walkthrough below shows how the generic loop handles a large request. The same mechanisms (one tool per step, scratchpad pages, artifacts between steps) apply to any multi-file task that is not a UI build from a spec.
+
+Here is every stage in detail.
 
 ### Stage 1 — Boot
 
 Same as before, except:
 - `cfg.AllowWrite = true`
 - All tools registered including `write_file`, `edit_file`, `append_file`, `workspace_terminal`, and `web_fetch`.
-- `maxMicroTasks = 24` (default), `totalRunTokens = 32768`.
+- `maxMicroTasks = 40` (default), `totalRunTokens = 262144`.
 
 ### Stage 2 — Plan
 
@@ -350,14 +402,14 @@ edit_file({
 
 ### Stage 4 — Budget
 
-After every LLM call, `ledger.RecordTokens()` accumulates usage. The `TaskBudget.NextStep()` check at the top of each loop iteration will return `ErrMaxTaskStepsExceeded` if any single task exceeds 16 steps. `ledger.CheckPrompt()` returns `ErrRunTokenBudgetExceeded` if the entire run exceeds 32,768 tokens.
+After every LLM call, `ledger.RecordTokens()` accumulates usage. The `TaskBudget.NextStep()` check at the top of each loop iteration will return `ErrMaxTaskStepsExceeded` if any single task exceeds 16 steps. `ledger.RecordTokens()` returns `ErrRunTokenBudgetExceeded` if the entire run exceeds 262,144 tokens. Running out of micro-tasks (40) is not an error: the run stops, is marked `incomplete`, and names the step it stopped before.
 
 For a 47-endpoint API, 6 tasks each consuming 2–5 LLM calls, total usage is roughly:
 - Planning: ~600 tokens
 - t1 fetch+summarize: ~800 tokens
 - t2–t6 file writes: ~1,000–2,000 tokens per task
 
-Comfortably under 32K. For very large APIs with 150+ endpoints, the scratchpad mechanism keeps token cost flat because later tasks retrieve specific sections from `session_scratchpad` rather than re-reading the full spec.
+Well under the 262,144-token run budget. For very large APIs with 150+ endpoints, the scratchpad mechanism keeps token cost flat because later tasks retrieve specific sections from `session_scratchpad` rather than re-reading the full spec.
 
 ### Stage 5 — Synthesize (`engine.go → synthesize`)
 
@@ -396,21 +448,125 @@ Run `npm install && npm run dev` to start.
 
 ---
 
+## Example 4 — Fix the Build, With Verified Steps (a real run)
+
+This is a real run with a 9B model (Qwythos-9B, Q4) on a small Go project whose `internal/cart/cart.go` calls a `shippingFee` function that does not exist. The repository has an `AGENTS.md` written by `/agentmd`. The log lines are from that run. It used a build from early in this feature's development, so the notes below also say what the current build adds.
+
+```
+minig --write "fix the build: go build ./... fails with internal/cart/cart.go:16:15: undefined: shippingFee. Shipping rules are in the README; make the tests pass"
+```
+
+### Stage 0 — Route
+
+`.minig/history.json` holds no unfinished task, the prompt does not start with `continue`, and it names no file an earlier task changed. Route: `new`.
+
+```
+[plan] session: new task
+```
+
+### Stage 1 — Evidence
+
+- `repoConventions` reads `AGENTS.md`.
+- `searchCodebase` finds the files the request is about, and `relatedTests` adds the test file next to them.
+- `quotedError` sees a Go compiler error in the request (`codeError`), cuts it at the sentence end, and searches the web for it.
+
+```
+[plan] evidence: rules from AGENTS.md; 4 relevant file(s): README.md, internal/cart/cart.go, AGENTS.md, internal/cart/cart_test.go; web search for "undefined: shippingFee"
+```
+
+### Stage 2 — Fixed prompt and plan
+
+`planFirst` returns the restatement and three tasks. "fix the build" matches `imperativeChange`, so the run is treated as a change even if the model had labelled it a question. `verifySteps` is on.
+
+```
+[plan] understood as (coding): fix the build: … — done when go build ./... succeeds and all tests pass — assuming the exact implementation …
+[plan] decomposed into 3 micro-task(s)
+```
+
+### Stage 3 — Execute, check, verify
+
+```
+[1/3 t1] read internal/cart/cart.go to see the current code and confirm the missing function
+  -> tool read_range({"path":"internal/cart/cart.go"})
+[2/3 t2] read internal/cart/cart_test.go to understand the expected behavior of shippingFee
+  -> tool read_range({"path":"internal/cart/cart_test.go"})
+[3/3 t3] edit internal/cart/cart.go to define shippingFee(sum) returning 0 if sum>=50 else 4.99
+  -> tool edit_file({"path":"internal/cart/cart.go","old_text":"package cart\n\n// Item is one …", …})
+```
+
+- t1 and t2 are reads, and they met their `done_when`.
+- t3 is an edit, and its `old_text` matched on the first try. In the current build, an edit step also gets the file as it is now (`editTargets`), and after the edit `editGuard` compiles the package (`go test -count=1 -run '^$' ./internal/cart`).
+- The planner had nothing more, and something changed. The request names `go build ./...` and asks for passing tests, so `verifyTask` forces `checkCommands`: `go build ./...` from the request, plus `make test` because the Makefile has a test target.
+
+```
+[plan] end-to-end verification of the success criteria
+[4/4 verify1] End-to-end verification. … The check command `go build ./... && make test` runs first; judge its output.
+  -> tool workspace_terminal({"command":"go build ./... && make test", …})
+[plan] verifier: confirming changes before done
+[0/0 verify] Verifier: run go build ./... && go test ./...
+[synth] synthesizing micro-task results
+```
+
+A `.go` file changed and `go.mod` exists, so the Verifier runs `go build ./... && go test ./...` itself, and the judge confirms from that output. The completion check finds nothing missing: a file changed, no test was requested, the checks passed.
+
+```
+The build and tests now pass. `go build ./...` succeeds and `go test ./...` reports `ok` for the `internal/cart` package.
+
+Assumptions made: the exact implementation of shippingFee (threshold $50, free shipping, else $4.99)
+
+[stats] tasks=5/4 tools=5 prompt_tok=11874 completion_tok=876 total_tok=12750 remaining_tok=249394
+```
+
+Five steps and 12,750 tokens. Earlier builds took 35k–114k tokens on the same request.
+
+### If t3 had broken the build
+
+`editGuard` would have marked t3 `done_when not met: the edit broke the file: cart.go:17: …`. That is a real error, so `fixAndRetry` would insert two steps. The first is a fix step whose `failure_evidence` holds the compiler line, the lines around `cart.go:17`, the file as it is now, and a web search. The second reruns t3. After two rounds without success, the step is split and the remaining steps are re-planned. The final answer would then say `Completion check: NOT met` with what is missing, never "fixed".
+
+---
+
+## Example 5 — Follow-Up, Continue, and the Honest Report
+
+**Follow-up.** After Example 4, a prompt starting `now also add a test …` is matched against the history. A prompt counts as a follow-up when it names a file an earlier task changed (`fileOverlap`), or when back-referencing wording (`refersBack`) or shared keywords (`wordOverlap`) are confirmed by the model. This one was routed as a follow-up:
+
+```
+[plan] session: follow-up of task-… (fix the build: go build ./... fails with …); starting from its COMPACT_CONTEXT
+[plan] evidence: prior context attached; rules from AGENTS.md; 5 relevant file(s): internal/cart/cart.go, internal/cart/cart_test.go, AGENTS.md, cmd/shop/main.go
+[plan] understood as (coding): add a test for an empty cart to internal/cart/cart_test.go — done when the test file includes a new test function for an empty cart and the test suite passes
+```
+
+The planner sees the earlier task's changed files, decisions, and open issues without rereading the transcript. Because the request asks for a test (`asksForTest`), the run is not done until a `_test.go` file changes. The end-to-end verify step waits until it does.
+
+**Continue.** If the run stops at the step limit, the record in `.minig/history.json` keeps every step with its status. Sending `continue` reactivates that task. `resumeTasks` starts at the first step that is not done, and the finished steps' results come back as evidence marked `met (earlier run)`.
+
+**The honest report.** On a harder request (add a Discount field to the cart, plus a test), the 9B model wrote the field and the discount logic and added a test. The test's expected value forgot the shipping fee, and the model could not correct it within the 40 steps. The run ended `incomplete` with `Completion check: NOT met` and named the bad expectation, instead of claiming success. The gates cannot make a small model write a correct test. They make sure the report says when it did not.
+
+---
+
 ## The Key Mechanisms — Where to Find Them in the Code
 
 | Mechanism | File | What it does |
 |---|---|---|
-| Config and flag parsing | `cmd/minig/main.go` | Maps env vars and CLI flags onto `config.Config`. `buildToolRegistry` gates write tools behind `AllowWrite`. |
+| Config and flag parsing | `cmd/minig/main.go` | Maps env vars and CLI flags onto `config.Config`. `buildToolRegistry` gates write tools behind `AllowWrite`. Static slash commands are answered here. |
+| Slash commands | `internal/command/command.go` | Command list, help, static answers. `NeedsEngine` sends `/agentmd` and `/compact` to the engine. |
+| Session history and routing | `internal/agent/session.go → routeSession` | `.minig/history.json`; continue / related / new; `COMPACT_CONTEXT`; `/compact`. |
+| AGENTS.md | `internal/agent/agentmd.go → agentMDCommand` | Repo facts → model draft → ungrounded commands and paths repaired once, then dropped. |
+| Evidence | `internal/agent/evidence.go → gatherEvidence` | `EVIDENCE_SUMMARY`: prior context, conventions, ranked file hits, tests, entry points, web search for a quoted error. |
+| Fixed prompt | `internal/agent/stages.go → FixedPrompt` | The restatement every later prompt plans from. `imperativeChange` keeps change requests actionable. |
 | Budget ledger | `internal/budget/budget.go` | `Ledger` tracks run-wide tokens. `TaskBudget` tracks per-task steps. Both use mutexes so a future concurrent executor would be safe. |
-| Planning | `internal/agent/planner.go → decompose` | Sends a minimal prompt (no tool schemas, just a one-line index). Parses JSON with `extractJSONObject` (handles markdown fences). `splitAtomic` enforces the ≤3-tools-per-task rule. `orderDAG` topological sort. |
-| Task prompt construction | `internal/agent/state.go → renderTaskPrompt` | Builds a fresh prompt every step from scratch. No chat history is carried. Only the `last_observation` from the previous tool call is included. `dependencyArtifacts` injects the artifact of each declared dependency. |
+| Planning | `internal/agent/planner.go → planFirst / planWith` | Sends a minimal prompt (no tool schemas, just a one-line index) plus the runtime header, snapshot, and evidence. Parses JSON with `extractJSONObject` (handles markdown fences). `splitAtomic` makes one-tool steps; `dropUnaskedWork`, `bindEditTools`, `defaultDoneWhen` correct the plan; `orderDAG` topological sort. |
+| Task prompt construction | `internal/agent/state.go → renderTaskPrompt` | Builds a fresh prompt every step from scratch. No chat history is carried. Only the `last_observation` from the previous tool call is included. `dependencyArtifacts` injects the artifact of each declared dependency; `failure_evidence` carries a fix step's error report. |
+| Edit file view | `internal/agent/stepcheck.go → editTargets` | Puts the current content (or a window) of the file an edit step changes into its prompt. |
 | Micro-task execution loop | `internal/agent/engine.go → executeMicroTask` | The inner `for` loop. Each iteration: build prompt → LLM call → parse tool call → execute tool → store result as observation. Breaks when LLM returns no tool call. |
 | Tool scoping | `internal/tool/tool.go → Registry.Specs` | Called with the task's specific tool list. Returns only those schemas. The LLM never sees unrelated tools. |
 | Tool execution | `internal/tool/tool.go → Registry.Execute` | Enforces allowlist, timeout (`context.WithTimeout`), and byte cap (`textutil.TruncateBytes`). |
 | OpenAPI parsing | `internal/tool/builtin/webfetch.go → summarizeAPISpec` | Detects `"openapi"` or `"swagger"` keys. Builds a compact sorted index. Stores full index in scratchpad. Returns a 6KB preview. |
 | File editing | `internal/tool/builtin/builtin.go → editFileTool` | `strings.Count` for exact-match validation. `findEditMismatchDiagnostic` for fuzzy near-line detection when match count is 0. |
 | Error self-correction | `internal/agent/engine.go → formatToolErrorDiagnostic` | Classifies error type (edit mismatch, file not found, SQL error) and returns a targeted recovery hint. This becomes the `observation` on the next step. |
-| Task failure recovery | `internal/agent/engine.go → recoverFailedTask` | If a task fails and its artifact is a tool name, inserts a new micro-task bound to that tool. If not, calls `decomposeStep` to split the failed task into ≤3 smaller ones. |
+| Step check | `internal/agent/stepcheck.go → checkStep` | Checks a change request's step against its `done_when`: tool errors, `editGuard` (compile/parse), exit-0 checks, then a judge call. |
+| Fix, then retry | `internal/agent/stepcheck.go → fixAndRetry` | Real error → fix step with `failureReport`, then a rerun with the last command (≤2 rounds). Tool or command misuse → plain retry with the file or the project's commands. |
+| Task failure recovery | `internal/agent/engine.go → recoverFailedTask` | If a task fails and its artifact is a tool name, inserts a new micro-task bound to that tool. If not, calls `decomposeStep` to split the failed task into ≤3 smaller ones. `replanRest` re-plans the remaining steps after that. |
+| Completion gates | `internal/agent/engine.go → Run`, `stepcheck.go` | `madeChange`/`noChangeGap`, `asksForTest`/`noTestGap`, `verifyTask` with `checkCommands`, `unbackedClaims`, `ungroundedPaths`; the Verifier in `verify.go`. |
 | Synthesis | `internal/agent/engine.go → synthesize` | Falls back to `assembleFallbackAnswer` if the token budget is too tight for another LLM call. |
 | Scratchpad | `internal/tool/builtin/scratchpad.go` | In-memory key/value store per run. Used by `web_fetch` to stash large API indexes. Cleaned up at the end of `engine.Run`. |
 | Safety / path containment | `internal/safety/safety.go` | `ws.Resolve` and `ws.ResolveExisting` reject any path that escapes the workspace root via `..` traversal or symlinks. |
@@ -419,14 +575,15 @@ Run `npm install && npm run dev` to start.
 
 ## Token Cost at Each Complexity Level
 
-| Prompt type | Planning calls | Worker LLM calls | Approx total tokens |
-|---|---|---|---|
-| Single read question | 1 | 1–2 | 500–1,200 |
-| Single file edit | 1 | 2–4 (read + edit) | 1,500–3,000 |
-| Multi-file refactor (5 tasks) | 1 | 10–20 | 8,000–15,000 |
-| Full UI from OpenAPI (6 tasks) | 1 | 15–35 | 12,000–28,000 |
+Measured with a 9B model on a small Go project:
 
-Each worker LLM call sees a context of only ~1,500–3,500 tokens (the task prompt + one tool schema + last observation). A 7B model at 4K context is never saturated.
+| Run | Steps | Total tokens |
+|---|---|---|
+| Question answered from the code (the shipping fee at exactly $50) | 3 | 12,007 |
+| Fix a build error, verified with `go build ./... && make test` and the Verifier (Example 4) | 5 | 12,750 |
+| The same fix request on earlier builds (model guessed `old_text`, misread the request as a question) | 10–24 | 35,017–114,193 |
+
+The planning call is the largest single prompt (project snapshot, evidence, and tool index: roughly 2,000–3,000 tokens). Each worker call sees the task prompt, one tool schema, and the last observation. An edit step also carries the file it edits, and a fix step carries up to 4 KB of failure evidence, so those prompts are larger. Every prompt stays inside the 16K task window.
 
 ---
 

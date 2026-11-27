@@ -21,8 +21,9 @@ Most modern coding agents are designed for trillion-parameter cloud models with 
 |---|---|---|
 | **Context Bloat** | **Micro-Decomposition**: Splits goals into a DAG of atomic tasks (e.g., *Find file* → *Inspect lines* → *Apply edit* → *Verify*). | Each task runs in a fresh, isolated ~2K–4K context window. |
 | **Tool Confusion** | **One schema per step**: A step that names several tools is split into a chain. The prompt carries a one-line tool index; `get_tool_schema` loads a single parameter schema on demand. | A sub-7B model is not asked to choose among 20 JSON schemas. |
-| **Silent Edits & Loops** | **Budget Ledger**: Hard step limits per task (default 16) and run-wide token caps (default 32K). | Prevents infinite loops and runaway GPU memory consumption. |
-| **Failing Edits** | **Retry, then split**: The same tool can be retried with the error text. A failed step is rebound to the tool it names, or split into at most three smaller steps. | The model is not asked to plan and edit in the same turn. |
+| **Silent Edits & Loops** | **Budget Ledger**: 40 steps per run, 16 tool turns per step, and a run-wide token cap (default 262,144). | Prevents infinite loops and runaway GPU memory consumption. |
+| **False "done"** | **Verified steps**: every step of a change request is checked against its `done_when` with real output, and the run ends with the project's own build and tests. | A claim the tools do not back is reported as not met. |
+| **Failing Edits** | **Fix, then retry**: a real error gets a fix step with the exact error, the lines it names, and the file; then the step reruns. Wrong `old_text` or a wrong command is retried with the file or the project's real commands. | The model repairs from evidence instead of guessing. |
 | **Heavy Dependencies** | **Pure Go Standard Library**: No Python runtime, no Node.js orchestration frameworks, zero external dependencies. | Fast native binary (<15 MB), instant startup, zero configuration friction. |
 | **Integration Needs** | **Dual Interface**: Runs as an interactive/scriptable CLI tool or an HTTP REST & SSE streaming API server. | Embeds into IDE extensions, terminals, web apps, and automated workflows. |
 
@@ -108,6 +109,9 @@ minig "Summarize the routing and middleware architecture of this repository"
 
 Live progress is streamed to `stderr`, and the final answer is rendered to `stdout`:
 ```
+[plan] session: new task
+[plan] evidence: 3 relevant file(s): internal/server/server.go, internal/server/middleware.go, cmd/minig/main.go
+[plan] understood as (question): explain how routes and middleware are wired — done when each route and middleware is named with its file
 [plan] decomposed into 3 micro-task(s)
 [1/3 t1] List repository structure and locate router files
   -> tool list_dir({"path":"."})
@@ -128,6 +132,8 @@ To allow the agent to create and modify files, pass `--write`:
 ```bash
 minig --write "Add a GET /metrics endpoint to the HTTP server returning basic uptime"
 ```
+
+A change request is checked step by step and ends with the project's own build and test commands. Nothing is committed unless the request says so. Send `minig --write continue` to resume an unfinished task.
 
 ### Structured JSON Mode (`--json`)
 For programmatic consumption, CI/CD pipelines, or editor integration:
@@ -279,7 +285,7 @@ minig --mcp "docker=mcp-server-docker" \
 
 ## Robust Error Fixing & Self-Correction
 
-A sub-7B model retries inside the current step, then the runtime narrows the work:
+Inside one step, a small model retries the bound tool with the error, then the runtime narrows the work. (The fix-then-retry loop across steps is described in the next section, under Stage 3.)
 
 1. `edit_file` returns a mismatch diagnostic. `read_range` prints `line|text`, so the next read shows the real indentation.
 2. That diagnostic becomes `last_observation`. Earlier chat turns are discarded. The model may retry the same bound tool up to `max_retries` (default 2).
@@ -295,7 +301,7 @@ Every run goes through four stages. Go collects facts, runs commands, and enforc
 - A follow-up of earlier work starts from that work's `COMPACT_CONTEXT`: its tasks, changed files, decisions, and open issues. A follow-up is detected when the prompt names a file an earlier task changed, or when the model confirms that wording such as "now also…" builds on an earlier task.
 - An unrelated prompt starts fresh, and no model call is needed to decide that.
 
-Two commands run through the engine:
+`/help`, `/tools`, `/status`, `/clear`, `/plan`, `/verify`, and `/resume` are answered in Go with no model call. Two commands run through the engine:
 - `/agentmd` inspects the repository: layout, manifests, scripts, Makefile targets, CI steps, configs, tests, and commit style. The model writes or updates `AGENTS.md` from those facts. Any command or path the repository doesn't have is sent back once for repair, then removed.
 - `/compact` saves `COMPACT_CONTEXT` for this session to `.minig/compact_context.md`.
 
@@ -327,8 +333,10 @@ How a failure is handled depends on what went wrong:
 Done means all of these hold:
 - A change request has actually changed something.
 - A requested test exists in a test file.
-- The end-to-end check has run the project's own build and test commands.
+- The project's own build and test commands have run: the end-to-end check forces the ones the request names or implies, and the Verifier builds the changed file types.
 - The answer claims no change that no step made.
+
+Files: `.minig/history.json` (tasks and steps), `.minig/active_task.md` (the current task and its evidence), `.minig/compact_context.md` (`/compact`), and `.minig/state.json` (milestones and the last Verifier verdict). All of them are written only with writes on in `local` mode. See [`docs/agent-guide.md`](./docs/agent-guide.md#31-sessions-slash-commands-and-the-minig-folder).
 
 Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WORKER=1` prints worker replies, and `MINIG_DEBUG_WORKER=2` adds their prompts.
 
@@ -357,6 +365,9 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 | `append_file` | Read-write | Append text, creating the file if needed |
 | `delete_file` | Read-write | Remove a regular file inside the workspace |
 | `workspace_terminal` | Read-write | Shell command with the workspace as cwd. Refuses `rm -rf /` and similar |
+| `generate_ui` | Read-write | Scaffold a frontend from an OpenAPI document, only for an explicit UI build request |
+| `json_doc` | Headless | Read a large JSON or OpenAPI document by page, tag, schema, or operation |
+| `finish_task` | Headless | Ends a run only after the Verifier or the UI build checks passed |
 | `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad` | Headless | Logs, HTTP, Python sandbox, alerts, and a per-run scratchpad |
 | `web_search` | Headless | Search the web for an error or API (DuckDuckGo, or SearXNG via `MINIG_SEARCH_URL`). Paths, user names, and e-mails are removed from the query. `MINIG_WEB_SEARCH=off` disables it |
 | `browser_check` | Headless | Render a URL in headless Chrome (`MINIG_CHROME` overrides the binary). First line `RESULT: PASS` or `RESULT: FAIL` with blank page, uncaught exceptions, failed resources, or missing `expect_text` |
@@ -386,10 +397,10 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 | `--port` | `8080` | HTTP API server port |
 | `--workspace-mode` | `local` | `local`, `none`, or `ephemeral` |
 | `--mcp` | none | Repeatable MCP spec as `name='command args...'` |
-| `--max-tasks` | `40` | Maximum micro-tasks per run (1–64) |
-| `--max-steps` | `16` | Maximum tool-call reasoning steps per micro-task |
+| `--max-tasks` | `40` | Maximum micro-tasks per run, including fix and verify steps (1–80) |
+| `--max-steps` | `16` | Maximum tool-call reasoning steps per micro-task (1–48) |
 | `--ctx-tokens` | `16384` | Max context tokens per isolated task |
-| `--total-tokens` | `32768` | Total token budget across the entire run |
+| `--total-tokens` | `262144` | Total token budget across the entire run |
 | `--json` | `false` | Emit structured JSON output on stdout |
 | `--quiet` | `false` | Suppress stderr progress events |
 | `--allow-remote` | `false` | Allow non-loopback LLM server addresses |
@@ -398,7 +409,7 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 ### Environment Variables
 
 All settings can be specified via environment variables:
-`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_RETRIES`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
 
 ---
 
@@ -421,6 +432,8 @@ Evaluated on an **NVIDIA RTX 4060 (8 GB VRAM)** with `Qwen2.5-Coder-7B-Instruct-
 - [`docs/agent-guide.md`](./docs/agent-guide.md): How to run minig as an agent — terminal, IDE, headless HTTP, triage, and MCP.
 - [`docs/technical.md`](./docs/technical.md): Code structure, run loop, and how to read, change, and maintain the repository.
 - [`docs/ide-setup.md`](./docs/ide-setup.md): Zed, IntelliJ IDEA, VS Code, and Python service setup.
+- [`docs/inside-the-hood.md`](./docs/inside-the-hood.md): One prompt traced through the code, from routing to the verified answer.
+- [`summary.md`](./summary.md): The one-page technical specification.
 - [`AGENT.md`](./AGENT.md): Full agent specification, prompt architectures, and safety contracts.
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md): Deep dive into stage implementation and instructions for adding custom capabilities (agentic workflows, built-in tools, MCP servers, and LLM backends).
 

@@ -78,6 +78,15 @@ Merge [`configs/ide/vscode.settings.json`](../configs/ide/vscode.settings.json) 
 }
 ```
 
+## After setup: what the editor gets
+
+- **Project folder.** minig starts from the folder the editor sends with `session/new`. A directory named in the prompt, or a nearby folder that holds a minig plan, takes over, and the chat shows `Working in <path>`.
+- **Slash commands.** `/help`, `/tools`, `/status`, `/plan`, `/verify`, `/resume`, `/clear`, `/agentmd`, and `/compact` appear in the editor's command menu. `/agentmd` writes `AGENTS.md` through the editor, so you see it as a normal file write.
+- **Sessions.** Tasks are recorded in the project's `.minig/history.json` with the chat's session id. `continue` resumes this chat's unfinished task (or the latest unfinished one in the project), and a follow-up starts from the earlier task's `COMPACT_CONTEXT`.
+- **Writes.** `minig acp` turns writes on. Set `"MINIG_ALLOW_WRITE": "false"` in `env` for a read-only session; history and `/compact` are then off as well.
+- **Updates.** After rebuilding or reinstalling `minig`, restart the agent server (or the editor). A running `minig acp` keeps using the old binary.
+- **Debugging.** Add `"MINIG_DEBUG_WORKER": "1"` (worker replies) or `"2"` (replies and prompts), or `"MINIG_DEBUG_PLAN": "1"` (plans and step verdicts), to `env`. The output goes to the agent's stderr log in the editor.
+
 ## Python services
 
 Start the headless service from any directory. It does not scan `.git` or the working tree.
