@@ -31,6 +31,8 @@ type spec struct {
 	description string
 	hint        string
 	run         func(Env, string) string
+	// engine commands need the model, so the agent engine runs them.
+	engine bool
 }
 
 // Advertised is the ACP availableCommands list.
@@ -55,6 +57,21 @@ func IsSlash(text string) bool {
 	return strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "//")
 }
 
+// NeedsEngine reports whether a slash command is run by the agent engine
+// (it needs the model) rather than answered here.
+func NeedsEngine(text string) bool {
+	if !IsSlash(text) {
+		return false
+	}
+	name, _ := split(text)
+	for _, cmd := range builtins {
+		if cmd.name == name && cmd.engine {
+			return true
+		}
+	}
+	return false
+}
+
 // Execute runs a slash command. Unknown commands return help text and do not fail.
 func Execute(text string, env Env) string {
 	name, args := split(text)
@@ -62,6 +79,9 @@ func Execute(text string, env Env) string {
 		return helpText()
 	}
 	for _, cmd := range builtins {
+		if cmd.name == name && cmd.engine {
+			return "/" + name + " is run by the agent; send it as a prompt."
+		}
 		if cmd.name == name && cmd.run != nil {
 			return cmd.run(env, args)
 		}
@@ -84,6 +104,8 @@ var builtins = []spec{
 	{name: "plan", description: "Show completed and pending milestones from .minig/state.json", run: planText},
 	{name: "verify", description: "Show the last Verifier verdict and the check it uses", run: verifyText},
 	{name: "resume", description: "Show how to continue the goal saved in .minig/state.json", run: resumeText},
+	{name: "agentmd", description: "Inspect the repository and write or update AGENTS.md", hint: "optional notes to include", engine: true},
+	{name: "compact", description: "Summarize this session's tasks, changed files, decisions and open issues into COMPACT_CONTEXT", engine: true},
 }
 
 func helpText() string {

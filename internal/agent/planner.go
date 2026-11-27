@@ -144,18 +144,18 @@ func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal 
 }
 
 func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback bool) ([]MicroTask, bool, error) {
-	tasks, more, _, err := e.planWith(ctx, ledger, userGoal, limit, fallback, false)
+	tasks, more, _, err := e.planWith(ctx, ledger, userGoal, limit, fallback, false, "")
 	return tasks, more, err
 }
 
 // planFirst is the opening planner call of a run. The model first restates
 // the request on its own terms (stage 1: the fixed prompt) and then plans the
 // first actions from that restatement (stage 2), in the same call.
-func (e *Engine) planFirst(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int) ([]MicroTask, bool, *FixedPrompt, error) {
-	return e.planWith(ctx, ledger, userGoal, limit, true, true)
+func (e *Engine) planFirst(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, evidence string) ([]MicroTask, bool, *FixedPrompt, error) {
+	return e.planWith(ctx, ledger, userGoal, limit, true, true, evidence)
 }
 
-func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback, stage1 bool) ([]MicroTask, bool, *FixedPrompt, error) {
+func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback, stage1 bool, evidence string) ([]MicroTask, bool, *FixedPrompt, error) {
 	if limit < 1 {
 		limit = 1
 	}
@@ -172,6 +172,8 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 			"Fetch a URL with web_fetch. Read a file with read_range. Name a file only when the goal or a directory listing names it.\n"+
 			"Do not read .minig/state.json. It is an internal record of an earlier run, not the user's milestone list.\n"+
 			"A long product request is still one read, one edit, or one command. Do not scaffold a project from a template.\n"+
+			"Repo rules (AGENTS.md, README) say how to work; they never add work the request does not ask for. Do not commit, push, tag, or open a pull request unless the request asks.\n"+
+			"Each task names its exact target (the file to read or edit, the command to run, the URL to request). done_when is what that step's own output must show (a command's output line, the file's new content, an HTTP status, a rendered page), never just \"done\". Prefer files from EVIDENCE_SUMMARY over guessing paths.\n"+
 			"Pick tools by purpose: web_search for unfamiliar errors or APIs; browser_check to prove a page renders without console errors; observability_http for REST calls; graphql to introspect or query GraphQL; postgres for a live database; sql_analyze for SQL in the code; log_analyze for logs; git_insights for history, hotspots, and file sizes; sys_inspect for ports, processes, and resources.\n"+
 			"Tool names: %s",
 		limit,
@@ -186,6 +188,9 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 	user := e.runtimeHeader(ledger) + "\n" + workspaceContext(e.cfg.WorkspaceRoot)
 	if stage1 {
 		user += projectSnapshot(e.cfg.WorkspaceRoot)
+	}
+	if evidence != "" {
+		user += evidence + "\n"
 	}
 	user += "Goal: " + clip(userGoal, 4000)
 	if fit := pickTools(userGoal, availableTools, nil); len(fit) > 0 {
@@ -255,6 +260,17 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 	}
 
 	tasks = splitAtomic(tasks)
+	tasks = dropUnaskedWork(ctx, tasks)
+	if len(tasks) == 0 {
+		if !fallback {
+			return nil, false, fixed, nil
+		}
+		return e.fallbackSlice(ctx, userGoal), false, fixed, nil
+	}
+	for i := range tasks {
+		tasks[i] = bindEditTools(tasks[i], availableTools)
+		tasks[i].DoneWhen = defaultDoneWhen(tasks[i])
+	}
 	if len(tasks) > limit {
 		tasks = tasks[:limit]
 		more = true

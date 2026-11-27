@@ -142,7 +142,7 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		defer closeMCP()
 		return mcpserver.Serve(ctx, reg, stdin, stdout)
 	case "":
-		if goal := strings.TrimSpace(strings.Join(fs.Args(), " ")); command.IsSlash(goal) {
+		if goal := strings.TrimSpace(strings.Join(fs.Args(), " ")); command.IsSlash(goal) && !command.NeedsEngine(goal) {
 			return runSlash(ctx, cfg, mcpSpecs, goal, stdout)
 		}
 	case "acp":

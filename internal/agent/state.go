@@ -73,6 +73,9 @@ func renderTaskPrompt(root, goal string, task MicroTask, done []TaskResult, obse
 	if art := dependencyArtifacts(task, done); art != "" {
 		fmt.Fprintf(&buf, "relevant_artifacts:\n%s\n", art)
 	}
+	if strings.TrimSpace(task.Context) != "" {
+		fmt.Fprintf(&buf, "failure_evidence:\n%s\n", task.Context)
+	}
 	if strings.TrimSpace(observation) != "" {
 		fmt.Fprintf(&buf, "last_observation:\n%s\n", clip(observation, maxObservation))
 	}

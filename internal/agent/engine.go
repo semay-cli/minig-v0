@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -72,6 +73,12 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	defer builtin.CleanupDocs(sessionID)
 	defer builtin.CleanupVerify(sessionID)
 	defer builtin.StopBackground(sessionID)
+	session := ""
+	if !ownSession {
+		session = sessionID
+	}
+	ctx = withSession(ctx, session)
+	ctx = context.WithValue(ctx, requestKey{}, userGoal)
 
 	ledger, err := budget.NewLedger(budget.Limits{
 		MaxTotalTokens:       e.cfg.TotalRunTokens,
@@ -81,6 +88,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	})
 	if err != nil {
 		return RunResult{}, err
+	}
+
+	// Stage 0: slash commands that need the model.
+	if name, args, ok := engineCommand(goal); ok {
+		switch name {
+		case "agentmd":
+			return e.agentMDCommand(ctx, ledger, args)
+		case "compact":
+			return e.compactCommand(ctx, ledger), nil
+		}
 	}
 
 	authorGoal, focus := goal, []string(nil)
@@ -93,8 +110,40 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		e.emit(Event{Kind: EventPlanReady, Message: msg, Stats: ledger.Stats()})
 	}
 	if e.wantsAuthorLoop(authorGoal) {
-		return e.runAuthorUntilDone(ctx, authorGoal, focus)
+		var tracker *taskTracker
+		if h := e.history(); h != nil {
+			tracker = &taskTracker{h: h, rec: h.begin(session, userGoal, nil)}
+		}
+		res, err := e.runAuthorUntilDone(ctx, authorGoal, focus)
+		if err == nil {
+			tracker.finish(res.Status, res.Answer, "", nil)
+		}
+		return res, err
 	}
+
+	// Stage 0: is this a continuation, a follow-up of earlier work, or a new
+	// task? The history records it either way.
+	h := e.history()
+	route := e.routeSession(ctx, ledger, h, goal)
+	var tracker *taskTracker
+	if h != nil {
+		var relatedIDs []string
+		for _, r := range route.related {
+			relatedIDs = append(relatedIDs, r.ID)
+		}
+		if route.kind == "continue" {
+			resumeID := route.resume.ID
+			h.archiveActive()
+			rec := h.find(resumeID)
+			rec.Status, rec.Updated, h.Active = "active", now(), rec.ID
+			h.save()
+			tracker = &taskTracker{h: h, rec: rec}
+			route.resume = rec
+		} else {
+			tracker = &taskTracker{h: h, rec: h.begin(session, userGoal, relatedIDs)}
+		}
+	}
+	e.emit(Event{Kind: EventPlanReady, Message: route.describe(), Stats: ledger.Stats()})
 
 	active := goal
 	adapt := len(goal) > 800
@@ -102,7 +151,28 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	var tasks []MicroTask
 	var more bool
 	var fixed *FixedPrompt
-	if replay, stop, ok := e.milestoneReplay(goal); ok {
+	var prior []TaskResult
+	var ev evidence
+	if route.kind == "continue" {
+		// Resume from the first micro-task that is not done, under the
+		// task's own brief, with the finished steps' evidence in hand.
+		rec := route.resume
+		tasks, prior = resumeTasks(rec)
+		active, fixed = firstNonEmpty(rec.Brief, rec.Request), rec.Fixed
+		if len(tasks) == 0 {
+			open := strings.Join(rec.Open, "; ")
+			if open == "" {
+				open = "finish the task and confirm its completion check"
+			}
+			tasks, more, err = e.planTasks(ctx, ledger, nextSlicePrompt(active, prior)+"\nResume this task. Still open: "+open, maxSliceTasks, true)
+			if err != nil {
+				return RunResult{}, err
+			}
+		}
+		if len(tasks) > 0 {
+			e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("resuming %q at step %s (%d step(s) left, %d done)", clip(rec.goalLine(), 120), tasks[0].ID, len(tasks), len(prior)), Stats: ledger.Stats()})
+		}
+	} else if replay, stop, ok := e.milestoneReplay(goal); ok {
 		if stop != "" {
 			return RunResult{Status: "failed", Answer: stop}, nil
 		}
@@ -125,8 +195,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		if adapt {
 			limit = 1
 		}
-		// Stages 1 and 2: restate the request, then plan from the restatement.
-		tasks, more, fixed, err = e.planFirst(ctx, ledger, active, limit)
+		// Stage 1: ground truth before planning — earlier related work, the
+		// repo's rules, the files the request is about, and a web search for
+		// a quoted error.
+		ev = e.gatherEvidence(ctx, userGoal, route.compact)
+		e.emit(Event{Kind: EventPlanReady, Message: ev.describe(), Stats: ledger.Stats()})
+		// Stage 2: restate the request, then plan micro-tasks from the
+		// restatement and the evidence.
+		tasks, more, fixed, err = e.planFirst(ctx, ledger, active, limit, ev.Summary())
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -134,12 +210,26 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			fixed = &FixedPrompt{Goal: clip(goal, 300), Type: "other"}
 		}
 		if fixed != nil {
+			fixed.Request = clip(userGoal, 2000)
+		}
+		if fixed != nil && !fixed.Actionable() && imperativeChange.MatchString(userGoal) {
+			// The request's own words ask for a change; a small model's
+			// "question" label must not switch off verification and fixing.
+			fixed.Type = "coding"
+		}
+		if fixed != nil {
 			fixed.Requirements = reqs
 			active = fixed.Brief(active)
 			e.emit(Event{Kind: EventPlanReady, Message: fixed.Summary(), Stats: ledger.Stats()})
 			if e.checkpointEnabled() {
-				writeActiveTask(e.cfg.WorkspaceRoot, userGoal, fixed)
+				writeActiveTask(e.cfg.WorkspaceRoot, userGoal, fixed, ev.Summary())
 			}
+		}
+		if line := route.priorLine(); line != "" {
+			active += "\n" + line
+		}
+		if files := ev.Files(); len(files) > 0 {
+			active += "\nRelevant files found before planning: " + strings.Join(firstN(files, 6), ", ")
 		}
 		if len(tasks) == 0 {
 			return RunResult{}, errors.New("planner returned no tasks")
@@ -158,17 +248,28 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		Stats:     ledger.Stats(),
 	})
 
-	results := make([]TaskResult, 0, len(tasks))
+	results := append(make([]TaskResult, 0, len(tasks)+len(prior)), prior...)
 	gapChecks, replans, verifyRuns := 0, 0, 0
 	openGap := "" // what the last completion check found missing
+	// Stage 3: steps of a request to change something are verified against
+	// their done_when, and a failure with error output is fixed, then rerun.
+	verifySteps := fixed != nil && fixed.Actionable() && changeRequest.MatchString(userGoal)
 
 	for idx := 0; idx < len(tasks); idx++ {
 		task := tasks[idx]
+		tracker.sync(active, fixed, tasks, idx, results)
 		if err := ctx.Err(); err != nil {
 			return RunResult{}, err
 		}
 
 		taskBudget, err := ledger.StartTask(task.ID)
+		if errors.Is(err, budget.ErrMaxMicroTasksExceeded) {
+			// Out of steps: report what was done and what was not, instead of
+			// failing the whole run.
+			openGap = strings.TrimSpace(openGap + fmt.Sprintf(" Stopped at the step limit (%d) before: %s.", e.cfg.MaxMicroTasks, clip(task.Goal, 160)))
+			tasks = tasks[:idx]
+			break
+		}
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -187,6 +288,13 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			return RunResult{}, fmt.Errorf("micro-task %q failed: %w", task.ID, err)
 		}
 		taskBudget.Complete()
+		if verifySteps && !locked {
+			wasFailed := res.Status == "failed"
+			res = e.checkStep(ctx, ledger, task, res)
+			if !wasFailed && res.Status == "failed" {
+				e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("step %s: done_when %s", task.ID, res.Check), Stats: ledger.Stats()})
+			}
+		}
 
 		results = append(results, res)
 
@@ -200,7 +308,15 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		})
 
 		recovered := false
-		if res.Status == "failed" && task.Depth < 1 {
+		if res.Status == "failed" && verifySteps && e.cfg.AllowWrite && !locked && !isVerifyTask(task) && !isFixStep(task) && fixable(res) && task.FixRound < maxFixRounds && ledger.Stats().TasksStarted+2 <= e.cfg.MaxMicroTasks {
+			// Fix before retrying: the exact error, the files it names and a
+			// web search go to a fix step; then the step runs again.
+			kids := e.fixAndRetry(ctx, task, res)
+			tasks = insertTasks(tasks, idx+1, kids)
+			recovered = true
+			e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("step %s failed (%s); fixing the cause, then running it again (round %d/%d)", task.ID, clip(firstLine(res.Output), 160), kids[0].FixRound, maxFixRounds), TaskTotal: len(tasks), Stats: ledger.Stats()})
+		}
+		if !recovered && res.Status == "failed" && task.Depth < 1 {
 			kids := e.recoverFailedTask(ctx, ledger, task, res)
 			if len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
 				recovered = true
@@ -215,9 +331,9 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		}
 		// Stage 3: a failure that could not be split changes the route, so
 		// the steps after it are planned again from the fixed goal.
-		if res.Status == "failed" && !recovered && !locked && fixed != nil && !isVerifyTask(task) && replans < maxReplans && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+		if res.Status == "failed" && !recovered && !locked && fixed != nil && !isVerifyTask(task) && !isFixStep(task) && replans < maxReplans && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
 			replans++
-			rest, err := e.replanRest(ctx, ledger, active, results, task, res)
+			rest, err := e.replanRest(ctx, ledger, active, results, task, res, ev.Files())
 			if err != nil {
 				return RunResult{}, err
 			}
@@ -279,7 +395,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		// Phase 2: the plan ends with an end-to-end verification that
 		// observes the success criteria; the completion check then judges
 		// that evidence. After fixes, verification runs again.
-		if !locked && idx == len(tasks)-1 && fixed != nil && fixed.Actionable() && !isVerifyTask(task) && verifyRuns < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+		if !locked && idx == len(tasks)-1 && fixed != nil && fixed.Actionable() && !isVerifyTask(task) && verifyRuns < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks && !(verifySteps && !madeChange(results)) && !(verifySteps && asksForTest.MatchString(userGoal) && !changedTestFile(results)) {
 			verifyRuns++
 			v := e.verifyTask(fixed, verifyRuns)
 			tasks = append(tasks, v)
@@ -297,6 +413,18 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				checkGoal = active
 			}
 			gap := requiredEvidence(goal, results, e.tools.Names())
+			if gap == "" && verifySteps && e.cfg.AllowWrite && !madeChange(results) {
+				// A request to change something is not met by reading and
+				// checking: nothing has been changed yet.
+				gap = noChangeGap + clip(fixed.Goal, 300)
+			}
+			if gap == "" && verifySteps && e.cfg.AllowWrite && asksForTest.MatchString(userGoal) && !changedTestFile(results) {
+				// Passing old tests is not the new test the request asks for.
+				gap = noTestGap
+				if len(ev.tests) > 0 {
+					gap += " Add it to " + strings.Join(firstN(ev.tests, 2), " or ") + "."
+				}
+			}
 			repeated := gap == "" && gapChecks > 1 && repeatsEvidence(results)
 			if repeated {
 				// The last step observed exactly what an earlier one did:
@@ -328,7 +456,25 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 					// The planner only repeated finished steps: the missing
 					// work itself becomes the next step, so the run moves on
 					// instead of ending short of the request.
-					next = []MicroTask{{ID: fmt.Sprintf("gap%d", gapChecks), Goal: gap + " Use a different tool or route than the steps already done.", DoneWhen: "that work is done", Tools: gapTools(gap, planningToolNames(e.tools.Names()))}}
+					step := MicroTask{ID: fmt.Sprintf("gap%d", gapChecks), Goal: gap + " Use a different tool or route than the steps already done.", DoneWhen: "that work is done", Tools: gapTools(gap, planningToolNames(e.tools.Names()))}
+					if verifySteps && !madeChange(results) {
+						// The missing work is the change itself: edit the
+						// files the evidence found, with their content shown.
+						step.Goal = "Make the change now: " + clip(fixed.Goal, 300)
+						if files := ev.Files(); len(files) > 0 {
+							step.Goal += ". Edit " + strings.Join(firstN(sourceFiles(files), 2), " and ")
+						}
+						step.DoneWhen = "the file change is written without error"
+						step.Tools = []string{"edit_file", "write_file", "workspace_terminal"}
+					} else if strings.HasPrefix(gap, noTestGap) {
+						step.Goal = "Write the new test the request asks for: " + clip(fixed.Goal, 240)
+						if len(ev.tests) > 0 {
+							step.Goal += ". Edit " + ev.tests[0]
+						}
+						step.DoneWhen = "the test file contains the new test"
+						step.Tools = []string{"edit_file", "write_file", "append_file"}
+					}
+					next = []MicroTask{step}
 				}
 				if ledger.Stats().TasksStarted+len(next) <= e.cfg.MaxMicroTasks {
 					tasks = append(tasks, next...)
@@ -346,7 +492,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			return RunResult{}, err
 		}
 	}
+	if madeChange(results) && strings.HasPrefix(openGap, noChangeGap) || changedTestFile(results) && strings.HasPrefix(openGap, noTestGap) {
+		// A later step did the missing work; that finding is out of date.
+		openGap = ""
+	}
 	e.saveCheckpoint(goal, results, more, verification)
+	tracker.sync(active, fixed, tasks, len(tasks), results)
+	finish := func(r RunResult) (RunResult, error) {
+		tracker.finish(r.Status, r.Answer, openGap, fixed)
+		return r, nil
+	}
 	status := runStatus(results)
 	if verification != nil && !verification.Confirmed {
 		status = "unverified"
@@ -363,14 +518,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				status = "incomplete"
 			}
 		}
-		return RunResult{
+		return finish(RunResult{
 			Status:       status,
 			Answer:       withStages(results[0].Output, fixed, openGap),
 			Tasks:        results,
 			Stats:        ledger.Stats(),
 			Planned:      len(tasks),
 			Verification: verification,
-		}, nil
+		})
 	}
 
 	e.emit(Event{
@@ -397,15 +552,22 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			status = "incomplete"
 		}
 	}
+	if bad := unbackedClaims(answer, results); len(bad) > 0 && verifySteps {
+		// Report only verified changes: a file no step wrote was not changed.
+		openGap = strings.TrimSpace(openGap + " No step in this run changed " + strings.Join(bad, ", ") + ", so any claim that it was changed is false.")
+		if status == "completed" {
+			status = "incomplete"
+		}
+	}
 
-	return RunResult{
+	return finish(RunResult{
 		Status:       status,
 		Answer:       withStages(answer, fixed, openGap),
 		Tasks:        results,
 		Stats:        ledger.Stats(),
 		Planned:      len(tasks),
 		Verification: verification,
-	}, nil
+	})
 }
 
 // maxGapChecks bounds how often one run re-plans after judging its results
@@ -483,10 +645,16 @@ func freshTasks(tasks []MicroTask, done []TaskResult) []MicroTask {
 	for _, res := range done {
 		seen[textutil.CompactWhitespace(res.Task.Goal)] = true
 	}
+	read := filesRead(done)
 	out := make([]MicroTask, 0, len(tasks))
 	for i, task := range tasks {
 		goal := textutil.CompactWhitespace(task.Goal)
 		if goal == "" || seen[goal] {
+			continue
+		}
+		if rereads(task, read) {
+			// The file's content is already in a step result and nothing
+			// changed it since; reading it again learns nothing.
 			continue
 		}
 		seen[goal] = true
@@ -691,6 +859,10 @@ func (e *Engine) executeMicroTask(
 
 	bound := boundToolNames(task.Tools)
 	task.Tools = bound
+	if view := editTargets(e.cfg.WorkspaceRoot, task); view != "" {
+		// An edit is only as good as its old_text: show the file as it is now.
+		task.Context = strings.TrimSpace(task.Context + "\n" + view)
+	}
 	toolIndex := ""
 	if len(bound) == 0 {
 		toolIndex = strings.Join(e.tools.Names(), ", ")
@@ -775,6 +947,15 @@ func (e *Engine) executeMicroTask(
 			if err := tb.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
 				return TaskResult{}, err
 			}
+			if os.Getenv("MINIG_DEBUG_WORKER") == "2" {
+				fmt.Fprintf(os.Stderr, "[debug worker %s prompt]\n%s\n[/prompt]\n", task.ID, messages[1].Content)
+			}
+			if os.Getenv("MINIG_DEBUG_WORKER") != "" {
+				fmt.Fprintf(os.Stderr, "[debug worker %s] content=%q reasoning=%q calls=%d prompt_tokens=%d completion_tokens=%d\n", task.ID, textutil.TruncateBytes(resp.Content, 600), textutil.TruncateBytes(resp.Reasoning, 400), len(resp.ToolCalls), resp.PromptTokens, resp.CompletionTokens)
+				for _, c := range resp.ToolCalls {
+					fmt.Fprintf(os.Stderr, "[debug worker %s] call %s %s\n", task.ID, c.Name, textutil.TruncateBytes(string(c.Arguments), 400))
+				}
+			}
 			if strings.TrimSpace(resp.Reasoning) != "" {
 				builtin.RememberThought(ctx, textutil.TruncateBytes(resp.Reasoning, 240))
 				e.emit(Event{
@@ -831,7 +1012,7 @@ func (e *Engine) executeMicroTask(
 				return TaskResult{
 					Task:       task,
 					Status:     "failed",
-					Output:     taskOutput("failed", "the model did not call the bound tool", ""),
+					Output:     taskOutput("failed", "the model did not call the bound tool", clip(firstNonEmpty(summaryOf(resp.Content), resp.Content), 400)),
 					TokensUsed: tb.TokensUsed(),
 					ToolCalls:  toolCallsCount,
 					ToolTrace:  trace,
@@ -1292,7 +1473,11 @@ func (e *Engine) synthesize(ctx context.Context, ledger *budget.Ledger, userGoal
 	var body strings.Builder
 	fmt.Fprintf(&body, "User Goal: %s\n\nCompleted Micro-Task Results:\n", userGoal)
 	for _, r := range results {
-		fmt.Fprintf(&body, "- [%s] (%s) %s => %s\n", r.Task.ID, r.Status, r.Task.Goal, r.Output)
+		state := r.Status
+		if r.Check != "" {
+			state += "; done_when " + r.Check
+		}
+		fmt.Fprintf(&body, "- [%s] (%s) %s => %s\n", r.Task.ID, state, r.Task.Goal, r.Output)
 		for _, item := range r.ToolTrace {
 			out := item.Output
 			if item.Error != "" {
@@ -1305,7 +1490,7 @@ func (e *Engine) synthesize(ctx context.Context, ledger *budget.Ledger, userGoal
 	messages := []llm.Message{
 		{
 			Role:    llm.RoleSystem,
-			Content: "Synthesize the completed micro-task results into a direct answer for the user goal. Report only what the tool outputs show. A step marked failed did not succeed, and a step's goal is what it tried, not what it achieved: never say something was fixed, addressed, works, or passes unless a tool output shows it. If a check found a problem, state the problem and its evidence. If the completion check is not met, say plainly what is not done. Say a milestone was rerun only when a completed step carried that milestone out. If the source file was empty or missing, say so. .minig/state.json is not the user's milestone list.",
+			Content: "Synthesize the completed micro-task results into a direct answer for the user goal. Report only what the tool outputs show. A step marked failed did not succeed, and a step's goal is what it tried, not what it achieved: never say something was fixed, addressed, works, or passes unless a tool output shows it. A step whose done_when is \"not met\" did not achieve its goal, even if a later step ran. If a check found a problem, state the problem and its evidence. If the completion check is not met, say plainly what is not done. Say a milestone was rerun only when a completed step carried that milestone out. If the source file was empty or missing, say so. .minig/state.json is not the user's milestone list.",
 		},
 		{
 			Role:    llm.RoleUser,

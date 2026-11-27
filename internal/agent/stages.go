@@ -34,6 +34,9 @@ type FixedPrompt struct {
 	// Requirements are every requirement read from a long request, chunk by
 	// chunk, so none is dropped (phase 0).
 	Requirements []string `json:"-"`
+	// Request is the user's own wording, for checks that look for the
+	// commands it names.
+	Request string `json:"-"`
 }
 
 const fixedPromptInstructions = `Before planning, restate the request on its own terms. Judge it only by its own words: it may be a different kind of task from anything earlier.
@@ -129,10 +132,18 @@ const maxReplans = 3
 
 // replanRest replaces the steps after a failed one with steps planned from
 // the fixed goal, the work done so far, and the failure.
-func (e *Engine) replanRest(ctx context.Context, ledger *budget.Ledger, active string, results []TaskResult, failed MicroTask, res TaskResult) ([]MicroTask, error) {
-	prompt := nextSlicePrompt(active, results) +
-		"\nThe step \"" + clip(failed.Goal, 160) + "\" failed: " + clip(res.Output, 400) +
-		"\nFind the root cause first. If the error is unfamiliar (a library, framework, or configuration message), make the first step a web_search for its exact text. Then plan the remaining steps so the goal is still reached, taking a different route around the failure."
+func (e *Engine) replanRest(ctx context.Context, ledger *budget.Ledger, active string, results []TaskResult, failed MicroTask, res TaskResult, files []string) ([]MicroTask, error) {
+	prompt := nextSlicePrompt(active, results)
+	if len(files) > 0 {
+		prompt += "\nRelevant files: " + strings.Join(firstN(files, 6), ", ")
+	}
+	prompt += "\nThe step \"" + clip(failed.Goal, 160) + "\" failed: " + failureLine(res) + "\nFind the root cause first."
+	if q := failureLine(res); codeError.MatchString(q) {
+		// Only a program's own error message is worth searching for, never
+		// the agent's description of a step.
+		prompt += " The error is a program message; if it is unfamiliar, make the first step a web_search for: " + q + "."
+	}
+	prompt += " Then plan the remaining steps so the goal is still reached, taking a different route around the failure."
 	next, _, err := e.planTasks(ctx, ledger, prompt, maxSliceTasks, false)
 	if err != nil {
 		return nil, err
@@ -435,18 +446,34 @@ func (e *Engine) verifyTask(f *FixedPrompt, n int) MicroTask {
 		criteria = []string{f.Goal}
 	}
 	tools := pickTools(strings.Join(criteria, " "), e.tools.Names(), verifyToolNames)
-	return MicroTask{
+	task := MicroTask{
 		ID:       fmt.Sprintf("verify%d", n),
 		Goal:     "End-to-end verification. Check each success criterion by observing real output: run the command or program, request the endpoint, open the page with browser_check, read the logs. Do not change files. For each criterion report met or not met with the evidence you observed. Criteria: " + strings.Join(criteria, "; "),
 		DoneWhen: "every criterion is reported as met or not met with observed evidence",
 		Tools:    tools,
 		Depth:    1, // a failed check is a finding for the completion check, not a step to split
 	}
+	text := strings.Join(append(append([]string{f.Goal, f.DoneWhen, f.Request}, criteria...), f.Constraints...), " ")
+	if cmds := checkCommands(e.cfg.WorkspaceRoot, text); len(cmds) > 0 && contains(e.tools.Names(), "workspace_terminal") {
+		// The project's own build and test commands are the check; Go runs
+		// them first so the verdict rests on their real output.
+		task.ForceCommand = strings.Join(cmds, " && ")
+		task.ForceTimeout = 300
+		rest := []string{"workspace_terminal"}
+		for _, t := range tools {
+			if t != "workspace_terminal" && len(rest) < 3 {
+				rest = append(rest, t)
+			}
+		}
+		task.Tools = rest
+		task.Goal += ". The check command `" + task.ForceCommand + "` runs first; judge its output."
+	}
+	return task
 }
 
 // writeActiveTask replaces .minig/active_task.md with this run's task, so
 // the record on disk is never an earlier task's.
-func writeActiveTask(root, raw string, f *FixedPrompt) {
+func writeActiveTask(root, raw string, f *FixedPrompt, evidence string) {
 	if strings.TrimSpace(root) == "" || f == nil {
 		return
 	}
@@ -454,6 +481,9 @@ func writeActiveTask(root, raw string, f *FixedPrompt) {
 	b.WriteString("# ACTIVE_TASK\n\nWritten at the start of this run; it replaces any earlier task.\n\n")
 	b.WriteString(f.Brief(""))
 	fmt.Fprintf(&b, "\n## Request\n\n%s\n", clip(raw, 6000))
+	if evidence != "" {
+		fmt.Fprintf(&b, "\n## Evidence gathered before planning\n\n%s\n", evidence)
+	}
 	dir := filepath.Join(root, ".minig")
 	if os.MkdirAll(dir, 0o755) == nil {
 		_ = os.WriteFile(filepath.Join(dir, "active_task.md"), []byte(b.String()), 0o644)

@@ -279,3 +279,24 @@ func TestSysInspect(t *testing.T) {
 		t.Fatalf("resources: %v\n%s", err, out)
 	}
 }
+
+func TestPathsMissingLeadingDirsResolve(t *testing.T) {
+	root := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(root, "internal", "cart"), 0o755)
+	_ = os.WriteFile(filepath.Join(root, "internal", "cart", "cart.go"), []byte("package cart\n// v1\n"), 0o644)
+	if got, ok := uniqueSuffixFile(root, "cart/cart.go"); !ok || got != "internal/cart/cart.go" {
+		t.Fatalf("got %q %v", got, ok)
+	}
+	if _, ok := uniqueSuffixFile(root, "other/cart.go"); ok {
+		t.Fatal("a different directory must not match")
+	}
+	ws, _ := safety.NewWorkspace(root)
+	out, err := (&editFileTool{ws: ws}).Execute(context.Background(), json.RawMessage(`{"path":"cart/cart.go","old_text":"// v1","new_text":"// v2"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(root, "internal", "cart", "cart.go"))
+	if !strings.Contains(string(raw), "// v2") || !strings.Contains(out, "internal/cart/cart.go") {
+		t.Fatalf("the edit must land in the one matching file and say so: %q %q", out, raw)
+	}
+}

@@ -52,7 +52,7 @@ func Default() Config {
 		ServerHost:         "0.0.0.0",
 		ServerPort:         8080,
 		APIKey:             "",
-		MaxMicroTasks:      24,
+		MaxMicroTasks:      40,
 		MaxStepsPerTask:    16,
 		TaskContextTokens:  16384,
 		TotalRunTokens:     262144,

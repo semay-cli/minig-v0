@@ -254,7 +254,7 @@ func (s *Server) prompt(parent context.Context, msg inbound) {
 	sess.cwd = ws.Root()
 	sess.mu.Unlock()
 
-	if command.IsSlash(text) {
+	if command.IsSlash(text) && !command.NeedsEngine(text) {
 		reply := command.Execute(text, s.commandEnv(reg, params.SessionID, ws.Root()))
 		s.notifyUpdate(params.SessionID, map[string]any{
 			"sessionUpdate": "agent_message_chunk",

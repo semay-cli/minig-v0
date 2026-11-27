@@ -286,6 +286,52 @@ A sub-7B model retries inside the current step, then the runtime narrows the wor
 3. If it answers `{"status":"failed","summary":"...","artifact":"read_range"}`, the next step is bound only to `read_range`.
 4. Otherwise the failed step is split once into at most three single-tool steps.
 
+## Sessions, Evidence, and Verified Steps
+
+Every run goes through four stages. Go collects facts, runs commands, and enforces the checks; the model plans and writes the code.
+
+**Stage 0: slash commands and session routing.** Each run is recorded in `.minig/history.json`, updated after every step (this needs `--write`; ACP has writes on). A new prompt is routed one of three ways:
+- `continue`, `keep going`, `next`: resumes the unfinished task from its first step that has not run.
+- A follow-up of earlier work starts from that work's `COMPACT_CONTEXT`: its tasks, changed files, decisions, and open issues. A follow-up is detected when the prompt names a file an earlier task changed, or when the model confirms that wording such as "now also…" builds on an earlier task.
+- An unrelated prompt starts fresh, and no model call is needed to decide that.
+
+Two commands run through the engine:
+- `/agentmd` inspects the repository: layout, manifests, scripts, Makefile targets, CI steps, configs, tests, and commit style. The model writes or updates `AGENTS.md` from those facts. Any command or path the repository doesn't have is sent back once for repair, then removed.
+- `/compact` saves `COMPACT_CONTEXT` for this session to `.minig/compact_context.md`.
+
+**Stage 1: evidence before planning.** The planner gets an `EVIDENCE_SUMMARY`:
+- the related prior context;
+- the repo rules (`AGENTS.md`, else the README);
+- the files and symbols the request names, ranked by file name, then definitions, then mentions, with nearby tests;
+- the entry points;
+- a web search for any program error quoted in the request.
+
+**Stage 2: micro-tasks.** Each task names its target and a `done_when` that its own output must show. Go makes these corrections to the plan:
+- It fills in a `done_when` from the tool when the model leaves it vague.
+- It rebinds an edit step that was given a non-editing tool.
+- It drops commit, push, or deploy steps the request never asked for.
+- It skips re-reading a file whose unchanged content is already in hand.
+
+**Stage 3: execute, verify, fix.** For requests that change something, each step is checked against its `done_when`:
+- A failed tool call fails the step.
+- A runtime claim backed only by build output fails the step.
+- An edited Go, JSON, or Python file must still compile or parse.
+- A build or test command that exits 0 meets "passes" or "succeeds".
+- Anything else goes to a short judge call that sees the tool output.
+
+How a failure is handled depends on what went wrong:
+- **Real error in the project:** gets a fix step. The fix step sees the exact error, the lines of the files the error points at, the current content of the file to edit, and a web search for the error. Then the original step runs again with the same command (two rounds), and only after that are the remaining steps planned again.
+- **Wrong tool input** (`old_text` not in the file): the step is retried with the file as it is now.
+- **Wrong command** (missing path, script, or make target): the step is retried with the project's real commands.
+
+Done means all of these hold:
+- A change request has actually changed something.
+- A requested test exists in a test file.
+- The end-to-end check has run the project's own build and test commands.
+- The answer claims no change that no step made.
+
+Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WORKER=1` prints worker replies, and `MINIG_DEBUG_WORKER=2` adds their prompts.
+
 ---
 
 ## Built-in Tools Reference
@@ -340,7 +386,7 @@ A sub-7B model retries inside the current step, then the runtime narrows the wor
 | `--port` | `8080` | HTTP API server port |
 | `--workspace-mode` | `local` | `local`, `none`, or `ephemeral` |
 | `--mcp` | none | Repeatable MCP spec as `name='command args...'` |
-| `--max-tasks` | `24` | Maximum micro-tasks per run (1–64) |
+| `--max-tasks` | `40` | Maximum micro-tasks per run (1–64) |
 | `--max-steps` | `16` | Maximum tool-call reasoning steps per micro-task |
 | `--ctx-tokens` | `16384` | Max context tokens per isolated task |
 | `--total-tokens` | `32768` | Total token budget across the entire run |
@@ -352,7 +398,7 @@ A sub-7B model retries inside the current step, then the runtime narrows the wor
 ### Environment Variables
 
 All settings can be specified via environment variables:
-`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
 
 ---
 

@@ -339,6 +339,8 @@ func (t *readRangeTool) readCandidates(path string) []string {
 			}
 			add(rel)
 		}
+	} else if match, ok := uniqueSuffixFile(t.ws.Root(), path); ok {
+		add(match) // "cart/cart.go" for internal/cart/cart.go
 	}
 	var text, blank, missing []string
 	for _, rel := range ordered {
@@ -498,6 +500,33 @@ func bareFileName(path string) (string, bool) {
 		return "", false
 	}
 	return path, true
+}
+
+// uniqueSuffixFile finds the one workspace file whose path ends with rel,
+// when rel itself does not exist.
+func uniqueSuffixFile(root, rel string) (string, bool) {
+	rel = filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rel), "./"))
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") || !strings.Contains(rel, "/") {
+		return "", false
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
+		return "", false
+	}
+	var hits []string
+	for _, match := range findNamedFiles(root, filepath.Base(rel)) {
+		r, err := filepath.Rel(root, match)
+		if err != nil {
+			continue
+		}
+		r = filepath.ToSlash(r)
+		if strings.HasSuffix(r, "/"+rel) {
+			hits = append(hits, r)
+		}
+	}
+	if len(hits) != 1 {
+		return "", false
+	}
+	return hits[0], true
 }
 
 func findNamedFiles(root, name string) []string {
@@ -772,12 +801,24 @@ func (t *editFileTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 	}
 
 	if del := EditorDelegateFrom(ctx); del != nil && del.SupportsRead() && del.SupportsWrite() {
+		if match, ok := uniqueSuffixFile(t.ws.Root(), args.Path); ok {
+			args.Path = match
+		}
 		return editViaEditor(ctx, del, args.Path, args.OldText, args.NewText)
 	}
 
 	resolved, err := t.ws.ResolveExisting(args.Path)
 	if err != nil {
-		return "", err
+		// A path missing its leading directories ("cart/cart.go") names the
+		// one file it can only mean.
+		match, ok := uniqueSuffixFile(t.ws.Root(), args.Path)
+		if !ok {
+			return "", err
+		}
+		if resolved, err = t.ws.ResolveExisting(match); err != nil {
+			return "", err
+		}
+		args.Path = match
 	}
 	info, err := os.Stat(resolved)
 	if err != nil {

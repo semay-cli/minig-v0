@@ -31,6 +31,13 @@ type MicroTask struct {
 	// Uses names finished steps from earlier slices whose output this step
 	// reads; they do not order the slice but their evidence is shown.
 	Uses []string `json:"-"`
+	// Context is evidence the step needs in full (a failure report for a
+	// fix step); the goal line alone is clipped.
+	Context string `json:"-"`
+	// FixOf names the failed step a fix or retry step belongs to, and
+	// FixRound counts the fix attempts for it.
+	FixOf    string `json:"-"`
+	FixRound int    `json:"-"`
 }
 
 // ToolTraceItem records a single tool invocation for telemetry and microservice consumers.
@@ -51,6 +58,9 @@ type TaskResult struct {
 	TokensUsed int             `json:"tokens_used"`
 	ToolCalls  int             `json:"tool_calls"`
 	ToolTrace  []ToolTraceItem `json:"tool_trace,omitempty"`
+	// Check is the step's done_when verdict: "met", "not met: why", or
+	// empty when the step was not checked.
+	Check string `json:"check,omitempty"`
 }
 
 // RunResult summarizes a completed agent run.
