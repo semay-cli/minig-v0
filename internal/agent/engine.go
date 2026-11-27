@@ -98,6 +98,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	locked := false
 	var tasks []MicroTask
 	var more bool
+	var fixed *FixedPrompt
 	if replay, stop, ok := e.milestoneReplay(goal); ok {
 		if stop != "" {
 			return RunResult{Status: "failed", Answer: stop}, nil
@@ -117,9 +118,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		if adapt {
 			limit = 1
 		}
-		tasks, more, err = e.planTasks(ctx, ledger, active, limit, true)
+		// Stages 1 and 2: restate the request, then plan from the restatement.
+		tasks, more, fixed, err = e.planFirst(ctx, ledger, active, limit)
 		if err != nil {
 			return RunResult{}, err
+		}
+		if fixed != nil {
+			active = fixed.Brief(active)
+			e.emit(Event{Kind: EventPlanReady, Message: fixed.Summary(), Stats: ledger.Stats()})
 		}
 		if len(tasks) == 0 {
 			return RunResult{}, errors.New("planner returned no tasks")
@@ -139,7 +145,8 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	})
 
 	results := make([]TaskResult, 0, len(tasks))
-	gapChecks := 0
+	gapChecks, replans := 0, 0
+	openGap := "" // what the last completion check found missing
 
 	for idx := 0; idx < len(tasks); idx++ {
 		task := tasks[idx]
@@ -178,9 +185,11 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			Stats:     ledger.Stats(),
 		})
 
+		recovered := false
 		if res.Status == "failed" && task.Depth < 1 {
 			kids := e.recoverFailedTask(ctx, ledger, task, res)
 			if len(kids) > 0 && ledger.Stats().TasksStarted+len(kids) <= e.cfg.MaxMicroTasks {
+				recovered = true
 				tasks = insertTasks(tasks, idx+1, kids)
 				e.emit(Event{
 					Kind:      EventPlanReady,
@@ -188,6 +197,19 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 					TaskTotal: len(tasks),
 					Stats:     ledger.Stats(),
 				})
+			}
+		}
+		// Stage 3: a failure that could not be split changes the route, so
+		// the steps after it are planned again from the fixed goal.
+		if res.Status == "failed" && !recovered && !locked && fixed != nil && replans < maxReplans && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+			replans++
+			rest, err := e.replanRest(ctx, ledger, active, results, task, res)
+			if err != nil {
+				return RunResult{}, err
+			}
+			if len(rest) > 0 && ledger.Stats().TasksStarted+len(rest) <= e.cfg.MaxMicroTasks {
+				tasks = append(tasks[:idx+1:idx+1], rest...)
+				e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("step %s failed; re-planned %d remaining step(s)", task.ID, len(rest)), TaskTotal: len(tasks), Stats: ledger.Stats()})
 			}
 		}
 		if id, page, ok := builtin.DocRemainder(ctx); ok && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
@@ -242,15 +264,29 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		}
 		// Out of planned work: before calling it done, check that the results
 		// answer the request. A listing is not a rerun; plan what is missing.
-		if !locked && idx == len(tasks)-1 && gapChecks < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks && needsOutcomeCheck(goal, results) {
+		if !locked && idx == len(tasks)-1 && gapChecks < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks && (fixed != nil || needsOutcomeCheck(goal, results)) {
+			// With a fixed prompt every run is checked against its own
+			// completion check; otherwise only action requests that did nothing.
 			gapChecks++
-			if gap := e.outcomeGap(ctx, ledger, goal, results); gap != "" {
+			checkGoal := goal
+			if fixed != nil {
+				checkGoal = active
+			}
+			gap := e.outcomeGap(ctx, ledger, checkGoal, results)
+			openGap = gap
+			if gap != "" {
 				next, _, err := e.planTasks(ctx, ledger, nextSlicePrompt(active, results)+"\nThe request is not met yet. Still missing: "+gap, maxSliceTasks, false)
 				if err != nil {
 					return RunResult{}, err
 				}
 				next = freshTasks(next, results)
-				if len(next) > 0 && ledger.Stats().TasksStarted+len(next) <= e.cfg.MaxMicroTasks {
+				if len(next) == 0 {
+					// The planner only repeated finished steps: the missing
+					// work itself becomes the next step, so the run moves on
+					// instead of ending short of the request.
+					next = []MicroTask{{ID: fmt.Sprintf("gap%d", gapChecks), Goal: gap + " Use a different tool or route than the steps already done.", DoneWhen: "that work is done", Tools: gapTools(gap, planningToolNames(e.tools.Names()))}}
+				}
+				if ledger.Stats().TasksStarted+len(next) <= e.cfg.MaxMicroTasks {
 					tasks = append(tasks, next...)
 					e.emit(Event{Kind: EventPlanReady, Message: "not done yet: " + clip(gap, 200), TaskTotal: len(tasks), Stats: ledger.Stats()})
 				}
@@ -272,10 +308,20 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		status = "unverified"
 	}
 
+	if openGap != "" && status == "completed" {
+		status = "incomplete"
+	}
+
 	if len(results) == 1 {
+		if bad := ungroundedPaths(results[0].Output, results); len(bad) > 0 && fixed != nil {
+			openGap = strings.TrimSpace(openGap + " No tool output shows " + strings.Join(bad, ", ") + "; treat those names as unverified.")
+			if status == "completed" {
+				status = "incomplete"
+			}
+		}
 		return RunResult{
 			Status:       status,
-			Answer:       results[0].Output,
+			Answer:       withStages(results[0].Output, fixed, openGap),
 			Tasks:        results,
 			Stats:        ledger.Stats(),
 			Planned:      len(tasks),
@@ -297,10 +343,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	if status == "completed" && (more || looksLikeDeferredWork(answer) || len(unexecutedPlan(answer)) > 0) {
 		status = "incomplete"
 	}
+	if bad := ungroundedPaths(answer, results); len(bad) > 0 && fixed != nil {
+		openGap = strings.TrimSpace(openGap + " No tool output shows " + strings.Join(bad, ", ") + "; treat those names as unverified.")
+		if status == "completed" {
+			status = "incomplete"
+		}
+	}
 
 	return RunResult{
 		Status:       status,
-		Answer:       answer,
+		Answer:       withStages(answer, fixed, openGap),
 		Tasks:        results,
 		Stats:        ledger.Stats(),
 		Planned:      len(tasks),
@@ -311,6 +363,11 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 // maxGapChecks bounds how often one run re-plans after judging its results
 // short of the request.
 const maxGapChecks = 3
+
+// maxTraceOutputBytes is how much of a tool result the trace keeps. Later
+// steps, the completion check, and the grounding check read the trace, so a
+// few hundred bytes (the first lines of a file list) is not enough evidence.
+const maxTraceOutputBytes = 6000
 
 func followUpTasks(task MicroTask, res TaskResult, done []TaskResult) []MicroTask {
 	if res.Status == "failed" {
@@ -815,7 +872,7 @@ func (e *Engine) executeMicroTask(
 				TaskID: task.ID,
 				Tool:   tc.Name,
 				Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
-				Output: textutil.TruncateBytes(toolOut, 240),
+				Output: textutil.TruncateBytes(toolOut, maxTraceOutputBytes),
 				Error:  errStr,
 			})
 			task.DocID = docID
@@ -837,7 +894,7 @@ func (e *Engine) executeMicroTask(
 			TaskID: task.ID,
 			Tool:   tc.Name,
 			Args:   textutil.TruncateBytes(string(tc.Arguments), 240),
-			Output: textutil.TruncateBytes(toolOut, 240),
+			Output: textutil.TruncateBytes(toolOut, maxTraceOutputBytes),
 			Error:  errStr,
 		})
 		if execErr != nil && !forced && failCount[tc.Name] <= e.cfg.MaxRetries {

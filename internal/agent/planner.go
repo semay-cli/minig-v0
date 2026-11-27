@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/semay-cli/minig-v0/internal/budget"
@@ -143,6 +144,18 @@ func (e *Engine) decompose(ctx context.Context, ledger *budget.Ledger, userGoal 
 }
 
 func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback bool) ([]MicroTask, bool, error) {
+	tasks, more, _, err := e.planWith(ctx, ledger, userGoal, limit, fallback, false)
+	return tasks, more, err
+}
+
+// planFirst is the opening planner call of a run. The model first restates
+// the request on its own terms (stage 1: the fixed prompt) and then plans the
+// first actions from that restatement (stage 2), in the same call.
+func (e *Engine) planFirst(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int) ([]MicroTask, bool, *FixedPrompt, error) {
+	return e.planWith(ctx, ledger, userGoal, limit, true, true)
+}
+
+func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal string, limit int, fallback, stage1 bool) ([]MicroTask, bool, *FixedPrompt, error) {
 	if limit < 1 {
 		limit = 1
 	}
@@ -153,7 +166,7 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 	sysPrompt := fmt.Sprintf(
 		"Plan only the next %d actions. Each action is one tool call. Do not do the work.\n"+
 			"The user message states the working directory. That is the directory the agent was called from. Paths are relative to it.\n"+
-			"Return JSON only: {\"more\":false,\"tasks\":[{\"id\":\"t1\",\"goal\":\"List the working directory\",\"done_when\":\"the top-level names are known\",\"depends_on\":[],\"tools\":[\"list_dir\"]}]}\n"+
+			"Return JSON only: %s\n"+
 			"Set more to true only when another action remains. If nothing remains, return {\"more\":false,\"tasks\":[]}.\n"+
 			"Do not plan list_available_tools, get_tool_schema, think, plan, or generate_ui.\n"+
 			"Fetch a URL with web_fetch. Read a file with read_range. Name a file only when the goal or a directory listing names it.\n"+
@@ -161,8 +174,14 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 			"A long product request is still one read, one edit, or one command. Do not scaffold a project from a template.\n"+
 			"Tool names: %s",
 		limit,
+		planExample(stage1),
 		e.plannerToolList(availableTools),
 	)
+	outTokens := maxPlanOutputTokens
+	if stage1 {
+		sysPrompt = fixedPromptInstructions + sysPrompt
+		outTokens += 256
+	}
 	user := e.runtimeHeader(ledger) + "\n" + workspaceContext(e.cfg.WorkspaceRoot) + "Goal: " + clip(userGoal, 500)
 	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
 		user += "\nNext unfinished item: " + action
@@ -175,15 +194,15 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 
 	promptTokens, err := e.provider.CountTokens(ctx, e.cfg.Model, messages, nil)
 	if err != nil {
-		return nil, false, fmt.Errorf("count planning tokens: %w", err)
+		return nil, false, nil, fmt.Errorf("count planning tokens: %w", err)
 	}
 	if err := ledger.CheckPrompt(promptTokens); err != nil {
-		return nil, false, fmt.Errorf("planning prompt exceeds budget: %w", err)
+		return nil, false, nil, fmt.Errorf("planning prompt exceeds budget: %w", err)
 	}
 
-	maxOut := e.clampCompletionTokens(promptTokens, maxPlanOutputTokens)
+	maxOut := e.clampCompletionTokens(promptTokens, outTokens)
 	if maxOut < 64 {
-		return nil, false, fmt.Errorf("%w: insufficient context room for planning", budget.ErrTaskContextExceeded)
+		return nil, false, nil, fmt.Errorf("%w: insufficient context room for planning", budget.ErrTaskContextExceeded)
 	}
 
 	resp, err := e.provider.Chat(ctx, llm.ChatRequest{
@@ -194,13 +213,20 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 		ResponseFormat: jsonObjectFormat,
 	})
 	if err != nil {
-		return nil, false, fmt.Errorf("planning inference failed: %w", err)
+		return nil, false, nil, fmt.Errorf("planning inference failed: %w", err)
 	}
 	if err := ledger.RecordTokens(resp.PromptTokens, resp.CompletionTokens); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 
 	rawPlan := modelJSON(resp)
+	if os.Getenv("MINIG_DEBUG_PLAN") != "" {
+		fmt.Fprintf(os.Stderr, "[debug plan] %s\n", rawPlan)
+	}
+	var fixed *FixedPrompt
+	if stage1 {
+		fixed = parseFixedPrompt(rawPlan)
+	}
 	tasks, ok := parsePlanJSON(rawPlan, availableTools)
 	more := planSaysMore(rawPlan)
 	if ok {
@@ -211,9 +237,9 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 	}
 	if !ok {
 		if !fallback {
-			return nil, false, nil
+			return nil, false, fixed, nil
 		}
-		return e.fallbackSlice(userGoal), false, nil
+		return e.fallbackSlice(userGoal), false, fixed, nil
 	}
 
 	tasks = splitAtomic(tasks)
@@ -222,11 +248,22 @@ func (e *Engine) planTasks(ctx context.Context, ledger *budget.Ledger, userGoal 
 		more = true
 	}
 
-	ordered, err := orderDAG(tasks)
+	ordered, err := orderDAG(dropForeignDeps(tasks))
 	if err != nil {
-		return nil, false, err
+		return nil, false, fixed, err
 	}
-	return ordered, more, nil
+	return ordered, more, fixed, nil
+}
+
+// planExample is the JSON shape the planner copies. A small model follows
+// the example more than the prose, so the stage-1 restatement is part of it.
+func planExample(stage1 bool) string {
+	// Placeholders, not a real step: a concrete example is copied verbatim.
+	task := `{"id":"t1","goal":"<one concrete action toward the goal>","done_when":"<what its output shows>","depends_on":[],"tools":["<one tool name from the list>"]}`
+	if !stage1 {
+		return `{"more":false,"tasks":[` + task + `]}`
+	}
+	return `{"fixed":{"goal":"...","type":"question","done_when":"...","constraints":[],"missing":[]},"more":true,"tasks":[` + task + `]}`
 }
 
 // runtimeHeader is the live budget line every planner call sees.
@@ -535,6 +572,28 @@ func closeJSON(s string) (string, bool) {
 }
 
 // orderDAG validates dependency references, rejects cycles, and returns a topological execution order.
+// dropForeignDeps moves dependencies on steps outside this slice to Uses. A
+// later slice names steps that already ran ("depends_on":["t1"]); those are
+// met and must not abort the run, but their output is still shown.
+func dropForeignDeps(tasks []MicroTask) []MicroTask {
+	ids := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		ids[t.ID] = true
+	}
+	for i := range tasks {
+		kept := tasks[i].DependsOn[:0:0]
+		for _, dep := range tasks[i].DependsOn {
+			if ids[dep] {
+				kept = append(kept, dep)
+			} else {
+				tasks[i].Uses = append(tasks[i].Uses, dep)
+			}
+		}
+		tasks[i].DependsOn = kept
+	}
+	return tasks
+}
+
 func orderDAG(tasks []MicroTask) ([]MicroTask, error) {
 	byID := make(map[string]MicroTask, len(tasks))
 	inDegree := make(map[string]int, len(tasks))

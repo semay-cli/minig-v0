@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 
@@ -22,7 +23,10 @@ resume is true when the request asks to run, rerun, continue, finish, verify, bu
 
 const outcomeSystemPrompt = `You check whether finished work answers a request.
 Return JSON only: {"done":true|false,"missing":"what still has to be done, as one concrete instruction"}.
-done is true only when the results carry out what the request asks. Listing or reading files does not carry out a request to run, build, fix, or change something.`
+done is true only when the results carry out what the request asks and meet its "Done when" check if one is given.
+Judge from the tool outputs, not from the step summaries: every fact the answer depends on (a name, a number, a path) must appear in a tool output. A tool that failed or returned an error proves nothing. A summary that states facts no tool output shows is not done.
+A comparison (largest, most, best, all, every) needs tool output that measures every candidate, not one of them.
+Listing or reading files does not carry out a request to run, build, fix, or change something.`
 
 // smallJSON makes one short JSON call. ok is false when the call could not be
 // made or returned nothing usable; callers then keep their default.
@@ -41,6 +45,9 @@ func (e *Engine) smallJSON(ctx context.Context, ledger *budget.Ledger, system, u
 		return "", false
 	}
 	_ = ledger.RecordTokens(resp.PromptTokens, resp.CompletionTokens)
+	if os.Getenv("MINIG_DEBUG_PLAN") != "" {
+		fmt.Fprintf(os.Stderr, "[debug judge] %s\n", modelJSON(resp))
+	}
 	obj, ok := extractJSONObject(modelJSON(resp))
 	return obj, ok
 }
@@ -90,9 +97,16 @@ func (e *Engine) outcomeGap(ctx context.Context, ledger *budget.Ledger, goal str
 	var b strings.Builder
 	fmt.Fprintf(&b, "Request: %s\n\nResults:\n", clip(goal, 1500))
 	for _, r := range results {
-		fmt.Fprintf(&b, "- %s [%s, %d tool calls]: %s\n", clip(r.Task.Goal, 160), r.Status, r.ToolCalls, clip(r.Output, 400))
+		fmt.Fprintf(&b, "- Step: %s [%s]\n  Summary: %s\n", clip(r.Task.Goal, 160), r.Status, clip(r.Output, 300))
+		for _, item := range r.ToolTrace {
+			out := item.Output
+			if item.Error != "" {
+				out = "ERROR: " + item.Error
+			}
+			fmt.Fprintf(&b, "  Tool %s(%s) returned: %s\n", item.Tool, clip(item.Args, 160), clip(out, 700))
+		}
 	}
-	obj, ok := e.smallJSON(ctx, ledger, outcomeSystemPrompt, clip(b.String(), 9000), 160)
+	obj, ok := e.smallJSON(ctx, ledger, outcomeSystemPrompt, clip(b.String(), 12000), 200)
 	if !ok {
 		return ""
 	}

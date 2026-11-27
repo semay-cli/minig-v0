@@ -28,6 +28,9 @@ type MicroTask struct {
 	ForceBase string `json:"-"`
 	// NoFollow stops a continuation task from scheduling another plan.
 	NoFollow bool `json:"-"`
+	// Uses names finished steps from earlier slices whose output this step
+	// reads; they do not order the slice but their evidence is shown.
+	Uses []string `json:"-"`
 }
 
 // ToolTraceItem records a single tool invocation for telemetry and microservice consumers.

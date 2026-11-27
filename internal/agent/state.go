@@ -101,22 +101,45 @@ func dependencyArtifacts(task MicroTask, done []TaskResult) string {
 		byID[res.Task.ID] = res
 	}
 	var buf strings.Builder
-	for _, dep := range task.DependsOn {
+	refs := append(append([]string(nil), task.DependsOn...), task.Uses...)
+	for _, dep := range refs {
 		res, ok := byID[dep]
 		if !ok {
 			continue
 		}
-		text := res.Artifact
-		if strings.TrimSpace(text) == "" {
-			text = res.Output
+		if text := evidenceOf(res); text != "" {
+			fmt.Fprintf(&buf, "- %s: %s\n", dep, text)
 		}
-		text = clip(text, 1500)
-		if text == "" {
-			continue
+	}
+	// Without named dependencies the step still sees what the previous step
+	// found: a file list or a read result is what the next action needs, and
+	// a one-line summary of it leads to guessed paths.
+	if buf.Len() == 0 && len(done) > 0 && len(task.DependsOn) == 0 {
+		last := done[len(done)-1]
+		if text := evidenceOf(last); text != "" {
+			fmt.Fprintf(&buf, "- %s (previous step): %s\n", last.Task.ID, text)
 		}
-		fmt.Fprintf(&buf, "- %s: %s\n", dep, text)
 	}
 	return strings.TrimRight(buf.String(), "\n")
+}
+
+// evidenceOf is what a finished step found: its successful tool outputs, or
+// its artifact or summary when it called no tool.
+func evidenceOf(res TaskResult) string {
+	var parts []string
+	for _, item := range res.ToolTrace {
+		if item.Error == "" && strings.TrimSpace(item.Output) != "" {
+			parts = append(parts, item.Tool+": "+item.Output)
+		}
+	}
+	text := strings.Join(parts, "\n")
+	if text == "" {
+		text = res.Artifact
+	}
+	if strings.TrimSpace(text) == "" {
+		text = res.Output
+	}
+	return clip(text, 1500)
 }
 
 func classifyAnswer(content string) (status, summary, artifact, kind string) {
