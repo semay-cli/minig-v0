@@ -321,10 +321,14 @@ func (s *Server) commandEnv(reg *tool.Registry, sessionID, workspace string) com
 func (s *Server) onEvent(sessionID string, ev agent.Event) {
 	switch ev.Kind {
 	case agent.EventPlanReady:
-		s.notifyUpdate(sessionID, map[string]any{
-			"sessionUpdate": "plan",
-			"message":       ev.Message,
-		})
+		// ACP plan updates carry only entries; a notice such as "resuming the
+		// saved plan" or "pass 2" is shown as agent text so the user sees it.
+		if strings.TrimSpace(ev.Message) != "" {
+			s.notifyUpdate(sessionID, map[string]any{
+				"sessionUpdate": "agent_thought_chunk",
+				"content":       map[string]any{"type": "text", "text": ev.Message + "\n"},
+			})
+		}
 	case agent.EventTaskStart:
 		s.notifyUpdate(sessionID, map[string]any{
 			"sessionUpdate": "agent_thought_chunk",
@@ -390,6 +394,22 @@ func (s *Server) cancelSession(params json.RawMessage) {
 }
 
 func (s *Server) call(ctx context.Context, method string, params any, out any) error {
+	return s.callWithin(ctx, method, params, out, 30*time.Second)
+}
+
+// callUntil waits as long as ctx allows: terminal/wait_for_exit lasts as long
+// as the command does.
+func (s *Server) callUntil(ctx context.Context, method string, params any, out any) error {
+	return s.callWithin(ctx, method, params, out, 0)
+}
+
+func (s *Server) callWithin(ctx context.Context, method string, params any, out any, limit time.Duration) error {
+	var timeout <-chan time.Time
+	if limit > 0 {
+		t := time.NewTimer(limit)
+		defer t.Stop()
+		timeout = t.C
+	}
 	id := s.nextID.Add(1)
 	key := strconv.FormatInt(id, 10)
 	ch := make(chan inbound, 1)
@@ -407,7 +427,7 @@ func (s *Server) call(ctx context.Context, method string, params any, out any) e
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-time.After(30 * time.Second):
+	case <-timeout:
 		return fmt.Errorf("%s timed out", method)
 	case msg := <-ch:
 		if msg.Error != nil {
@@ -523,26 +543,69 @@ func (d *ideDelegate) CreateTerminal(ctx context.Context, command, cwd string) (
 	if err != nil {
 		return "", err
 	}
-	var res struct {
+	var created struct {
 		Output     string `json:"output"`
 		TerminalID string `json:"terminalId"`
 		ExitCode   *int   `json:"exitCode"`
 	}
 	err = d.srv.call(ctx, "terminal/create", map[string]any{
-		"sessionId": d.sessionID,
-		"command":   command,
-		"cwd":       abs,
-	}, &res)
+		"sessionId":       d.sessionID,
+		"command":         "sh",
+		"args":            []string{"-c", command},
+		"cwd":             abs,
+		"outputByteLimit": 256 * 1024,
+	}, &created)
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(res.Output) != "" {
-		return res.Output, nil
+	if created.TerminalID == "" {
+		// A client that ran the command inline and answered with its result.
+		if created.ExitCode != nil && *created.ExitCode != 0 {
+			return created.Output, &builtin.TerminalExitError{Code: *created.ExitCode}
+		}
+		if created.ExitCode == nil {
+			return "", errors.New("terminal/create returned neither a terminal nor an exit code")
+		}
+		return created.Output, nil
 	}
-	if res.TerminalID != "" {
-		return "terminal " + res.TerminalID, nil
+	ref := map[string]any{"sessionId": d.sessionID, "terminalId": created.TerminalID}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.srv.call(rctx, "terminal/release", ref, nil)
+	}()
+	// terminal/create only starts the command: wait for it to exit before
+	// reading the output, or a check "passes" before it has run.
+	var exit struct {
+		ExitCode *int    `json:"exitCode"`
+		Signal   *string `json:"signal"`
 	}
-	return "terminal created", nil
+	if err := d.srv.callUntil(ctx, "terminal/wait_for_exit", ref, &exit); err != nil {
+		kctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = d.srv.call(kctx, "terminal/kill", ref, nil)
+		out := d.terminalOutput(kctx, ref)
+		return out, err
+	}
+	out := d.terminalOutput(ctx, ref)
+	if exit.Signal != nil && *exit.Signal != "" {
+		return out, &builtin.TerminalExitError{Code: -1, Signal: *exit.Signal}
+	}
+	if exit.ExitCode == nil {
+		return out, errors.New("terminal/wait_for_exit returned no exit status")
+	}
+	if *exit.ExitCode != 0 {
+		return out, &builtin.TerminalExitError{Code: *exit.ExitCode}
+	}
+	return out, nil
+}
+
+func (d *ideDelegate) terminalOutput(ctx context.Context, ref map[string]any) string {
+	var res struct {
+		Output string `json:"output"`
+	}
+	_ = d.srv.call(ctx, "terminal/output", ref, &res)
+	return res.Output
 }
 
 // absPath turns a model path into the absolute path ACP file and terminal

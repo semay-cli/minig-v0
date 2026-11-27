@@ -95,10 +95,6 @@ func (t *workspaceTerminalTool) Execute(ctx context.Context, rawArgs json.RawMes
 		}
 	}
 
-	if del := EditorDelegateFrom(ctx); del != nil && del.SupportsTerminal() {
-		return del.CreateTerminal(ctx, cmdStr, t.ws.Root())
-	}
-
 	dir := t.ws.Root()
 	if cwd := strings.TrimSpace(args.Cwd); cwd != "" && cwd != "." {
 		resolved, err := t.ws.Resolve(cwd)
@@ -135,16 +131,37 @@ func (t *workspaceTerminalTool) Execute(ctx context.Context, rawArgs json.RawMes
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(cmdCtx, "sh", "-c", cmdStr)
-	cmd.Dir = dir
-
-	output, runErr := cmd.CombinedOutput()
+	var output string
+	var runErr error
 	exitCode := 0
-	if cmd.ProcessState != nil {
-		exitCode = cmd.ProcessState.ExitCode()
+	ran := false
+	if del := EditorDelegateFrom(ctx); del != nil && del.SupportsTerminal() {
+		// The IDE runs the command in its terminal; the delegate waits for the
+		// exit and returns the real output, so checks are judged the same way
+		// as a local run. A terminal the IDE cannot provide falls back to a
+		// local run.
+		out, err := del.CreateTerminal(cmdCtx, cmdStr, dir)
+		var exitErr *TerminalExitError
+		switch {
+		case err == nil:
+			output, ran = out, true
+		case errors.As(err, &exitErr):
+			output, runErr, exitCode, ran = out, err, exitErr.Code, true
+		case cmdCtx.Err() != nil:
+			output, runErr, ran = out, err, true
+		}
+	}
+	if !ran {
+		cmd := exec.CommandContext(cmdCtx, "sh", "-c", cmdStr)
+		cmd.Dir = dir
+		raw, err := cmd.CombinedOutput()
+		output, runErr = string(raw), err
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
 	}
 
-	outStr := keepTail(string(output), maxTerminalOutputBytes)
+	outStr := keepTail(output, maxTerminalOutputBytes)
 
 	if errors.Is(cmdCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Sprintf("Command timed out after %s\nPartial output:\n%s", timeout, outStr),

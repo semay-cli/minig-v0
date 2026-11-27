@@ -17,7 +17,22 @@ type EditorDelegate interface {
 	SupportsTerminal() bool
 	ReadTextFile(ctx context.Context, path string, line, limit int) (string, error)
 	WriteTextFile(ctx context.Context, path, content string) (string, error)
+	// CreateTerminal runs command in the IDE and waits for it to exit. It
+	// returns the output, and a *TerminalExitError when the exit code is not 0.
 	CreateTerminal(ctx context.Context, command, cwd string) (string, error)
+}
+
+// TerminalExitError reports a command that ran in the IDE terminal and failed.
+type TerminalExitError struct {
+	Code   int
+	Signal string
+}
+
+func (e *TerminalExitError) Error() string {
+	if e.Signal != "" {
+		return "terminated by signal " + e.Signal
+	}
+	return fmt.Sprintf("exit code %d", e.Code)
 }
 
 // WithEditorDelegate attaches an IDE delegate to the tool execution context.

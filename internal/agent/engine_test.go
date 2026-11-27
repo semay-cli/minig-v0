@@ -435,6 +435,7 @@ func TestChecklistContinuesAfterAToolCall(t *testing.T) {
 		{Content: "Read version.txt.\n- [ ] Edit the greeting"},
 		{Content: "Edited the greeting."},
 		{Content: `{"more":false,"tasks":[]}`},
+		{Content: `{"done":true,"missing":""}`}, // outcome check: nothing was written
 		{Content: "Done."},
 	}}
 	eng, err := NewEngine(cfg, mock, reg, nil)

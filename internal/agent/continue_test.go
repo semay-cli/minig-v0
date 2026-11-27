@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ func TestParseFocus(t *testing.T) {
 		"rerun the last 2 milestones":                       {"m16", "m17"},
 		"continue where we left off":                        nil,
 		"milestone 40":                                      nil, // out of range
+		"run the last mile stone again and auto fix errors": {"m17"},
 	}
 	for prompt, want := range cases {
 		if got := parseFocus(prompt, ms); !reflect.DeepEqual(got, want) {
@@ -57,11 +59,11 @@ func TestContinuationUsesStoredGoal(t *testing.T) {
 	e.cfg.WorkspaceRoot = root
 	e.cfg.AllowWrite = true
 	e.cfg.WorkspaceMode = "local"
-	got, focus, ok := e.continuation("run the last milestone 17 standalone")
+	got, focus, ok := e.continuation(context.Background(), nil, "run the last milestone 17 standalone")
 	if !ok || got != goal || !reflect.DeepEqual(focus, []string{"m17"}) {
 		t.Fatalf("got %q %v %v", got, focus, ok)
 	}
-	if _, _, ok := e.continuation("explain how the api client works"); ok {
+	if _, _, ok := e.continuation(context.Background(), nil, "explain how the api client works"); ok {
 		t.Fatal("an unrelated question must not resume the build")
 	}
 }
@@ -103,5 +105,19 @@ func TestIsCheckCommand(t *testing.T) {
 		if got := isCheckCommand(cmd); got != want {
 			t.Errorf("%q: got %v", cmd, got)
 		}
+	}
+}
+
+func TestOutcomeCheckOnlyForActionWithoutWork(t *testing.T) {
+	listing := []TaskResult{{ToolTrace: []ToolTraceItem{{Tool: "list_dir"}}}}
+	if !needsOutcomeCheck("run the last mile stone again and auto fix errors", listing) {
+		t.Fatal("an action request answered by a listing must be checked")
+	}
+	if needsOutcomeCheck("what is in this folder", listing) {
+		t.Fatal("a question needs no outcome check")
+	}
+	ran := []TaskResult{{ToolTrace: []ToolTraceItem{{Tool: "workspace_terminal"}}}}
+	if needsOutcomeCheck("fix the errors", ran) {
+		t.Fatal("work was done; the verifier covers it")
 	}
 }

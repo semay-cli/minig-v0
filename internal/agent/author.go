@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -2061,9 +2062,12 @@ func (r *authorRun) release(ctx context.Context) (bool, string) {
 		}
 		r.results = append(r.results, lint)
 	}
+	// A free port each time: a preview left from an earlier pass or run must
+	// not make this one fail or answer in its place.
+	port := freePort()
 	steps := []MicroTask{
-		{ID: "preview", Goal: "Start vite preview on 127.0.0.1:4173", Tools: []string{"workspace_terminal"}, ForceCommand: "npm run preview -- --host 127.0.0.1 --port 4173 --strictPort", ForceTimeout: 20, ForceBackground: true},
-		{ID: "preview_check", Goal: "Check that the preview returns HTTP 200", Tools: []string{"workspace_terminal"}, ForceCommand: `ok=1; for i in $(seq 1 20); do code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4173/ || true); if [ "$code" = "200" ]; then echo status:200; ok=0; break; fi; sleep 1; done; exit $ok`, ForceTimeout: 40},
+		{ID: "preview", Goal: fmt.Sprintf("Start vite preview on 127.0.0.1:%d", port), Tools: []string{"workspace_terminal"}, ForceCommand: fmt.Sprintf("npm run preview -- --host 127.0.0.1 --port %d --strictPort", port), ForceTimeout: 20, ForceBackground: true},
+		{ID: "preview_check", Goal: "Check that the preview returns HTTP 200", Tools: []string{"workspace_terminal"}, ForceCommand: fmt.Sprintf(`ok=1; for i in $(seq 1 20); do code=$(curl -s -o /dev/null -w '%%{http_code}' http://127.0.0.1:%d/ || true); if [ "$code" = "200" ]; then echo status:200; ok=0; break; fi; sleep 1; done; exit $ok`, port), ForceTimeout: 40},
 	}
 	for _, st := range steps {
 		r.n++
@@ -2078,6 +2082,7 @@ func (r *authorRun) release(ctx context.Context) (bool, string) {
 	}
 	builtin.MarkVerified(ctx, "tsc")
 	builtin.MarkVerified(ctx, "build")
+	builtin.MarkVerified(ctx, "preview")
 	r.n++
 	fin, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: "finish", Goal: "Call finish_task", Tools: []string{"finish_task"}, ForceCommand: "Model-planned and model-written React app: all milestones done, tsc and npm run build passed, preview returned HTTP 200."}, nil, r.n)
 	if err != nil {
@@ -2091,6 +2096,7 @@ func (r *authorRun) release(ctx context.Context) (bool, string) {
 }
 
 func (r *authorRun) finish(ctx context.Context, finished bool, stopped string) RunResult {
+	r.noteStop(ctx, finished, stopped)
 	probe := probeBackend(ctx, r.root)
 	writeVerification(r.root, r.results, finished, probe)
 	v := &checkpoint.Verification{Check: "tsc; npm run build; preview HTTP 200", Tool: "workspace_terminal"}
@@ -2148,6 +2154,15 @@ func lockWorkspace(root string) (func(), error) {
 		return nil, err
 	}
 	return func() { _ = os.Remove(path) }, nil
+}
+
+func freePort() int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 4173
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
 }
 
 func processAlive(pid int) bool {

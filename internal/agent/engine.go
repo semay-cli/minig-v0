@@ -81,7 +81,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	}
 
 	authorGoal, focus := goal, []string(nil)
-	if stored, f, ok := e.continuation(goal); ok {
+	if stored, f, ok := e.continuation(ctx, ledger, goal); ok {
 		authorGoal, focus = stored, f
 		msg := "resuming the saved plan in " + e.cfg.WorkspaceRoot
 		if len(focus) > 0 {
@@ -139,6 +139,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	})
 
 	results := make([]TaskResult, 0, len(tasks))
+	gapChecks := 0
 
 	for idx := 0; idx < len(tasks); idx++ {
 		task := tasks[idx]
@@ -239,6 +240,22 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				})
 			}
 		}
+		// Out of planned work: before calling it done, check that the results
+		// answer the request. A listing is not a rerun; plan what is missing.
+		if !locked && idx == len(tasks)-1 && gapChecks < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks && needsOutcomeCheck(goal, results) {
+			gapChecks++
+			if gap := e.outcomeGap(ctx, ledger, goal, results); gap != "" {
+				next, _, err := e.planTasks(ctx, ledger, nextSlicePrompt(active, results)+"\nThe request is not met yet. Still missing: "+gap, maxSliceTasks, false)
+				if err != nil {
+					return RunResult{}, err
+				}
+				next = freshTasks(next, results)
+				if len(next) > 0 && ledger.Stats().TasksStarted+len(next) <= e.cfg.MaxMicroTasks {
+					tasks = append(tasks, next...)
+					e.emit(Event{Kind: EventPlanReady, Message: "not done yet: " + clip(gap, 200), TaskTotal: len(tasks), Stats: ledger.Stats()})
+				}
+			}
+		}
 	}
 
 	var verification *checkpoint.Verification
@@ -290,6 +307,10 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		Verification: verification,
 	}, nil
 }
+
+// maxGapChecks bounds how often one run re-plans after judging its results
+// short of the request.
+const maxGapChecks = 3
 
 func followUpTasks(task MicroTask, res TaskResult, done []TaskResult) []MicroTask {
 	if res.Status == "failed" {

@@ -23,6 +23,10 @@ type agentPlan struct {
 	Milestones []milestone `json:"milestones"`
 	// Repairs counts typecheck repairs per file across runs.
 	Repairs map[string]int `json:"repairs,omitempty"`
+	// LastStop is how the previous pass ended; a pass that ends the same way
+	// is diagnosed and fixed before the next one. Tried lists those fixes.
+	LastStop string   `json:"last_stop,omitempty"`
+	Tried    []string `json:"tried,omitempty"`
 }
 
 type milestone struct {

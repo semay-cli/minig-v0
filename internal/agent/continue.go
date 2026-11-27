@@ -22,27 +22,29 @@ import (
 var errWorkspaceBusy = errors.New("workspace busy")
 
 var (
-	continueWords = regexp.MustCompile(`(?i)\b(continue|resume|re-?run|keep going|carry on|pick up|finish|left off|where (?:we|you) (?:stopped|were)|todo(?:\.md)?|plan\.json|mi\w*ton\w*|m\d+)\b`)
+	continueWords = regexp.MustCompile(`(?i)\b(continue|resume|re-?run|again|keep going|auto-?fix|fix (?:the )?errors|carry on|pick up|finish|left off|where (?:we|you) (?:stopped|were)|todo(?:\.md)?|plan\.json|mi\w*ton\w*|m\d+)\b`)
 	// "milestone 17", "milestones 3-5", "m17", "m3 to m5"; the stem tolerates typos.
 	focusRange = regexp.MustCompile(`(?i)\b(?:mi\w*ton\w*\s*#?|m)(\d+)(?:\s*(?:-|to|through|\.\.)\s*(?:m|mi\w*ton\w*\s*)?(\d+))?\b`)
 	// "the last 3 milestones"
 	focusLastN = regexp.MustCompile(`(?i)\blast\s+(\d+)\s+mi\w*ton\w*`)
 	focusLast  = regexp.MustCompile(`(?i)\b(?:the\s+)?last\s+mi\w*ton\w*\b`)
-	absPath    = regexp.MustCompile(`(?:^|[\s"'(=])(/[^\s"'()<>|;]+)`)
+	// "mile stone", "mile-stone"
+	splitMilestone = regexp.MustCompile(`(?i)\bmile[\s-]+stone`)
+	absPath        = regexp.MustCompile(`(?:^|[\s"'(=])(/[^\s"'()<>|;]+)`)
 )
 
 // continuation turns a short request such as "rerun milestone 17" or
 // "continue from TODO.md" into the stored build goal of the plan in the
 // workspace, plus the milestones it names. The model's plan, not the wording
 // of the follow-up prompt, decides what the build is.
-func (e *Engine) continuation(prompt string) (string, []string, bool) {
+func (e *Engine) continuation(ctx context.Context, ledger *budget.Ledger, prompt string) (string, []string, bool) {
 	if !e.checkpointEnabled() {
 		return "", nil, false
 	}
 	if isBuildGoal(prompt) && firstURL(prompt) != "" {
 		return "", nil, false // a full build request stands on its own
 	}
-	if len(prompt) > 1500 || !continueWords.MatchString(prompt) {
+	if len(prompt) > 1500 {
 		return "", nil, false
 	}
 	plan, ok := loadAgentPlan(e.cfg.WorkspaceRoot)
@@ -53,7 +55,19 @@ func (e *Engine) continuation(prompt string) (string, []string, bool) {
 	if goal == "" {
 		return "", nil, false
 	}
-	return goal, parseFocus(prompt, plan.Milestones), true
+	text := splitMilestone.ReplaceAllString(prompt, "milestone")
+	if continueWords.MatchString(text) {
+		return goal, parseFocus(text, plan.Milestones), true
+	}
+	// No clear wording: the model reads the request against the plan's state.
+	if ledger == nil {
+		return "", nil, false
+	}
+	focus, ok := e.routeToPlan(ctx, ledger, prompt, plan)
+	if !ok {
+		return "", nil, false
+	}
+	return goal, focus, true
 }
 
 // storedGoal is the request the plan was made for. Older plans kept only its
@@ -71,6 +85,7 @@ func storedGoal(root string, plan *agentPlan) string {
 // parseFocus lists the milestone IDs a request names. Empty means the whole
 // plan.
 func parseFocus(prompt string, ms []milestone) []string {
+	prompt = splitMilestone.ReplaceAllString(prompt, "milestone")
 	n := len(ms)
 	picked := map[int]bool{}
 	add := func(i int) {
