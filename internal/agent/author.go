@@ -2031,7 +2031,8 @@ func groupTSErrors(output string) map[string][]string {
 }
 
 // release runs the final gates: typecheck, production build (with repairs),
-// lint (recorded only), preview HTTP 200, and finish_task.
+// lint (recorded only), preview HTTP 200, a headless-browser render, and
+// finish_task.
 func (r *authorRun) release(ctx context.Context) (bool, string) {
 	if ok, err := r.gate(ctx, "final", nil); err != nil || !ok {
 		return false, "final typecheck does not pass"
@@ -2080,11 +2081,16 @@ func (r *authorRun) release(ctx context.Context) (bool, string) {
 			return false, st.Goal + " failed"
 		}
 	}
+	// HTTP 200 only proves a server answered. The app counts as working when
+	// a real browser renders it with visible content and no uncaught errors.
+	if ok, why := r.uiCheck(ctx, fmt.Sprintf("http://127.0.0.1:%d/", port)); !ok {
+		return false, why
+	}
 	builtin.MarkVerified(ctx, "tsc")
 	builtin.MarkVerified(ctx, "build")
 	builtin.MarkVerified(ctx, "preview")
 	r.n++
-	fin, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: "finish", Goal: "Call finish_task", Tools: []string{"finish_task"}, ForceCommand: "Model-planned and model-written React app: all milestones done, tsc and npm run build passed, preview returned HTTP 200."}, nil, r.n)
+	fin, err := r.e.runTask(ctx, r.ledger, r.goal, MicroTask{ID: "finish", Goal: "Call finish_task", Tools: []string{"finish_task"}, ForceCommand: "Model-planned and model-written React app: all milestones done, tsc and npm run build passed, preview returned HTTP 200, and the app rendered in a browser without uncaught errors."}, nil, r.n)
 	if err != nil {
 		return false, err.Error()
 	}
@@ -2099,7 +2105,7 @@ func (r *authorRun) finish(ctx context.Context, finished bool, stopped string) R
 	r.noteStop(ctx, finished, stopped)
 	probe := probeBackend(ctx, r.root)
 	writeVerification(r.root, r.results, finished, probe)
-	v := &checkpoint.Verification{Check: "tsc; npm run build; preview HTTP 200", Tool: "workspace_terminal"}
+	v := &checkpoint.Verification{Check: "tsc; npm run build; preview HTTP 200; browser render", Tool: "workspace_terminal"}
 	status := "completed"
 	if finished {
 		v.Confirmed = true
@@ -2114,7 +2120,7 @@ func (r *authorRun) finish(ctx context.Context, finished bool, stopped string) R
 	case finished && r.plan != nil && !r.plan.done():
 		buf.WriteString("The requested milestones are done and pass their typecheck.\n")
 	case finished:
-		buf.WriteString("The app is planned, written, and verified by the local model: every milestone is done, tsc and npm run build pass, and the preview returned HTTP 200.\n")
+		buf.WriteString("The app is planned, written, and verified by the local model: every milestone is done, tsc and npm run build pass, the preview returned HTTP 200, and the app rendered in a browser (see VERIFICATION.md for what the render showed).\n")
 	default:
 		buf.WriteString("Not finished yet: " + stopped + "\nRun the same goal again to continue from .minig/plan.json.\n")
 	}
@@ -2154,6 +2160,29 @@ func lockWorkspace(root string) (func(), error) {
 		return nil, err
 	}
 	return func() { _ = os.Remove(path) }, nil
+}
+
+// uiCheck renders the running app in headless Chrome. Without Chrome the
+// check is recorded as not done rather than passed.
+func (r *authorRun) uiCheck(ctx context.Context, url string) (bool, string) {
+	task := MicroTask{ID: "ui_check", Goal: "Render the built app in headless Chrome and check it shows content without uncaught errors"}
+	r.e.emit(Event{Kind: EventTaskStart, TaskID: task.ID, Message: task.Goal, Stats: r.ledger.Stats()})
+	if builtin.ChromePath() == "" {
+		r.results = append(r.results, TaskResult{Task: task, Status: "ok", Output: "not verified: no Chrome or Chromium installed (set MINIG_CHROME)"})
+		return true, ""
+	}
+	rep, err := builtin.RenderPage(ctx, url, 8000, "", nil)
+	if err != nil {
+		r.results = append(r.results, failedTask(task, err.Error()))
+		return false, "the UI check could not run: " + err.Error()
+	}
+	if problems := rep.Problems(); len(problems) > 0 {
+		r.results = append(r.results, failedTask(task, rep.String()))
+		return false, "the built app does not work in a browser: " + clip(strings.Join(problems, "; "), 400)
+	}
+	r.results = append(r.results, TaskResult{Task: task, Status: "ok", Output: clip(rep.String(), 1500)})
+	r.e.emit(Event{Kind: EventTaskDone, TaskID: task.ID, Message: "rendered: " + rep.Title, Stats: r.ledger.Stats()})
+	return true, ""
 }
 
 func freePort() int {

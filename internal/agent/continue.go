@@ -22,7 +22,7 @@ import (
 var errWorkspaceBusy = errors.New("workspace busy")
 
 var (
-	continueWords = regexp.MustCompile(`(?i)\b(continue|resume|re-?run|again|keep going|auto-?fix|fix (?:the )?errors|carry on|pick up|finish|left off|where (?:we|you) (?:stopped|were)|todo(?:\.md)?|plan\.json|mi\w*ton\w*|m\d+)\b`)
+	continueWords = regexp.MustCompile(`(?i)\b(continue|resume|re-?run|keep going|carry on|pick up|finish|left off|where (?:we|you) (?:stopped|were)|todo(?:\.md)?|plan\.json|mi\w*ton\w*|m\d+)\b`)
 	// "milestone 17", "milestones 3-5", "m17", "m3 to m5"; the stem tolerates typos.
 	focusRange = regexp.MustCompile(`(?i)\b(?:mi\w*ton\w*\s*#?|m)(\d+)(?:\s*(?:-|to|through|\.\.)\s*(?:m|mi\w*ton\w*\s*)?(\d+))?\b`)
 	// "the last 3 milestones"

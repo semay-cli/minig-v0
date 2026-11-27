@@ -19,13 +19,14 @@ import (
 
 const routeSystemPrompt = `You route a request inside a project that has a saved build plan.
 Return JSON only: {"resume":true|false,"milestones":["m17"],"reason":"short"}.
-resume is true when the request asks to run, rerun, continue, finish, verify, build, or fix errors in the planned project. milestones lists the plan IDs the request names (empty for the whole plan; "the last milestone" is the last ID). resume is false for questions, explanations, or work unrelated to the plan.`
+resume is true only when the request explicitly asks to continue, resume, rerun, or finish the saved plan, its milestones, or TODO.md. A new request about the same project (fix an error, add a feature, explain something) is resume=false: it is planned fresh as its own task. milestones lists the plan IDs the request names (empty for the whole plan; "the last milestone" is the last ID). resume is false for questions, explanations, or work unrelated to the plan.`
 
 const outcomeSystemPrompt = `You check whether finished work answers a request.
 Return JSON only: {"done":true|false,"missing":"what still has to be done, as one concrete instruction"}.
 done is true only when the results carry out what the request asks and meet its "Done when" check if one is given.
-Judge from the tool outputs, not from the step summaries: every fact the answer depends on (a name, a number, a path) must appear in a tool output. A tool that failed or returned an error proves nothing. A summary that states facts no tool output shows is not done.
+Judge from the tool outputs, not from the step summaries: every fact the answer depends on (a name, a number, a path) must appear in a tool output. A tool that could not run (not found, refused, timed out, bad arguments) proves nothing. A check that ran and reported a failing result (page check failed, a test failed, a non-200 status) is evidence of that result. A summary that states facts no tool output shows is not done.
 A comparison (largest, most, best, all, every) needs tool output that measures every candidate, not one of them.
+When the request asks to check, verify, test, or report whether something holds, it is done once the check ran and its result is known: a failing result is the answer, not missing work. Never ask to fix or change what the request only asked to check.
 Listing or reading files does not carry out a request to run, build, fix, or change something.`
 
 // smallJSON makes one short JSON call. ok is false when the call could not be

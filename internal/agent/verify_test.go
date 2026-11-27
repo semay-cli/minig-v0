@@ -60,7 +60,7 @@ func TestVerifierConfirmsWritesAndCheckpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mock.Requests[0].Messages[1].Content, "[RUNTIME: tasks_remaining=24/24 | tokens_remaining=32768/32768 | write=true]") {
+	if !strings.Contains(mock.Requests[0].Messages[1].Content, "[RUNTIME: tasks_remaining=24/24 | tokens_remaining=262144/262144 | write=true]") {
 		t.Fatalf("planner header missing: %s", mock.Requests[0].Messages[1].Content)
 	}
 	if res.Verification == nil || !res.Verification.Confirmed || res.Verification.Tool != "read_range" {

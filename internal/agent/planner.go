@@ -172,6 +172,7 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 			"Fetch a URL with web_fetch. Read a file with read_range. Name a file only when the goal or a directory listing names it.\n"+
 			"Do not read .minig/state.json. It is an internal record of an earlier run, not the user's milestone list.\n"+
 			"A long product request is still one read, one edit, or one command. Do not scaffold a project from a template.\n"+
+			"Pick tools by purpose: web_search for unfamiliar errors or APIs; browser_check to prove a page renders without console errors; observability_http for REST calls; graphql to introspect or query GraphQL; postgres for a live database; sql_analyze for SQL in the code; log_analyze for logs; git_insights for history, hotspots, and file sizes; sys_inspect for ports, processes, and resources.\n"+
 			"Tool names: %s",
 		limit,
 		planExample(stage1),
@@ -182,9 +183,20 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 		sysPrompt = fixedPromptInstructions + sysPrompt
 		outTokens += 256
 	}
-	user := e.runtimeHeader(ledger) + "\n" + workspaceContext(e.cfg.WorkspaceRoot) + "Goal: " + clip(userGoal, 500)
-	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
-		user += "\nNext unfinished item: " + action
+	user := e.runtimeHeader(ledger) + "\n" + workspaceContext(e.cfg.WorkspaceRoot)
+	if stage1 {
+		user += projectSnapshot(e.cfg.WorkspaceRoot)
+	}
+	user += "Goal: " + clip(userGoal, 4000)
+	if fit := pickTools(userGoal, availableTools, nil); len(fit) > 0 {
+		// A small model follows a named suggestion more readily than a
+		// guide in the system prompt.
+		user += "\nTools that fit this request: " + strings.Join(fit, ", ")
+	}
+	if checklistAllowed(ctx) {
+		if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
+			user += "\nNext unfinished item: " + action
+		}
 	}
 
 	messages := []llm.Message{
@@ -239,7 +251,7 @@ func (e *Engine) planWith(ctx context.Context, ledger *budget.Ledger, userGoal s
 		if !fallback {
 			return nil, false, fixed, nil
 		}
-		return e.fallbackSlice(userGoal), false, fixed, nil
+		return e.fallbackSlice(ctx, userGoal), false, fixed, nil
 	}
 
 	tasks = splitAtomic(tasks)
@@ -352,9 +364,9 @@ func wantsToolCatalog(goal string) bool {
 	return strings.Contains(g, "what tools") || strings.Contains(g, "which tools") || strings.Contains(g, "list the tools")
 }
 
-func (e *Engine) fallbackSlice(userGoal string) []MicroTask {
+func (e *Engine) fallbackSlice(ctx context.Context, userGoal string) []MicroTask {
 	goal := userGoal
-	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" {
+	if action := nextChecklistAction(e.cfg.WorkspaceRoot); action != "" && checklistAllowed(ctx) {
 		goal = action
 	} else if next := nextActionLine(userGoal); next != "" {
 		goal = next

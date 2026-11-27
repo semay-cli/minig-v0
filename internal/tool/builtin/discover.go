@@ -116,15 +116,15 @@ func toolCategory(name string) string {
 	case "list_dir", "read_range", "search_text", "file_info", "glob_files",
 		"write_file", "edit_file", "append_file", "delete_file", "create_file", "mkdir", "workspace_code":
 		return "files"
-	case "git":
+	case "git", "git_insights":
 		return "git"
-	case "postgres":
+	case "postgres", "graphql", "sql_analyze":
 		return "data"
 	case "think", "plan", "list_available_tools", "get_tool_schema", "session_scratchpad", "json_doc", "finish_task":
 		return "agent"
 	case "workspace_terminal", "sandbox_python":
 		return "compute"
-	case "observability_http", "log_template_miner", "alert_dispatch", "web_fetch", "doc_extract":
+	case "observability_http", "log_template_miner", "log_analyze", "sys_inspect", "alert_dispatch", "web_fetch", "web_search", "browser_check", "doc_extract":
 		return "ops"
 	default:
 		return "other"
@@ -157,4 +157,11 @@ var toolExamples = map[string]string{
 	"finish_task":          `{"summary":"tsc, npm run build, and preview returned 200"}`,
 	"generate_ui":          `{"spec_path":"spec/doc.json"}`,
 	"workspace_terminal":   `{"command":"npm run build","timeout_seconds":180}`,
+	"web_search":           `{"query":"vite preview strictPort port already in use"}`,
+	"browser_check":        `{"url":"http://127.0.0.1:5173/","expect_text":["Sign in"]}`,
+	"graphql":              `{"endpoint":"http://localhost:8080/v1/graphql","action":"introspect"}`,
+	"log_analyze":          `{"path":"logs/app.log","mode":"summary","level":"warn"}`,
+	"git_insights":         `{"action":"largest","ext":"go","limit":10}`,
+	"sql_analyze":          `{"action":"issues"}`,
+	"sys_inspect":          `{"action":"port","port":5173}`,
 }

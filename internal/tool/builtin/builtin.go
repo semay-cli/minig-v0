@@ -47,6 +47,8 @@ func registerShared(reg *tool.Registry) error {
 		&sandboxPythonTool{},
 		&alertDispatchTool{},
 		&webFetchTool{},
+		&webSearchTool{},
+		&browserCheckTool{},
 		&docExtractTool{},
 		&sessionScratchpadTool{},
 		&jsonDocTool{},
@@ -89,6 +91,11 @@ func RegisterAll(reg *tool.Registry, ws *safety.Workspace, allowWrite bool) erro
 		&fileInfoTool{ws: ws},
 		&globFilesTool{ws: ws},
 		&gitTool{ws: ws, allowWrite: allowWrite},
+		&gitInsightsTool{ws: ws},
+		&sqlAnalyzeTool{ws: ws},
+		&logAnalyzeTool{ws: ws},
+		&sysInspectTool{root: ws.Root()},
+		&graphqlTool{allowWrite: allowWrite},
 	}
 	if allowWrite {
 		tools = append(tools,

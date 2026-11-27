@@ -143,6 +143,11 @@ func (r *Registry) Execute(ctx context.Context, allowed []string, name string, r
 	}
 
 	timeout := r.timeout
+	// A tool that needs longer than the default (a page render, a schema
+	// introspection) says so.
+	if d, ok := t.(interface{ MaxDuration() time.Duration }); ok && d.MaxDuration() > timeout {
+		timeout = d.MaxDuration()
+	}
 	if trimmedName == "workspace_terminal" && timeout < 5*time.Minute {
 		timeout = 5 * time.Minute
 	}

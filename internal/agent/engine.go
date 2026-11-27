@@ -59,6 +59,9 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	}
 
 	ctx = builtin.WithBoard(ctx, builtin.NewBoard())
+	// Every prompt is a new task: an old TODO.md only guides a request that
+	// names it.
+	ctx = withChecklistScope(ctx, userGoal)
 	sessionID, _ := ctx.Value(builtin.ScratchpadSessionKey).(string)
 	ownSession := strings.TrimSpace(sessionID) == ""
 	if ownSession {
@@ -107,9 +110,13 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		locked = true
 		active = goal + "\nEach active task is one milestone taken from the file named in the request. Carry that milestone out. .minig/state.json is an earlier run record, not this list."
 	} else {
+		var reqs []string
 		if adapt {
-			active, err = e.workingGoal(ctx, ledger, goal)
-			if err != nil {
+			// Phase 0: read a long request part by part so no requirement
+			// in its middle is dropped; fall back to a brief if that fails.
+			if reqs = e.ingest(ctx, ledger, userGoal); len(reqs) > 0 {
+				active = "Request (opening): " + clip(goal, 600) + "\n" + workspaceFacts(e.cfg.WorkspaceRoot)
+			} else if active, err = e.workingGoal(ctx, ledger, goal); err != nil {
 				return RunResult{}, err
 			}
 		}
@@ -123,9 +130,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		if err != nil {
 			return RunResult{}, err
 		}
+		if fixed == nil && len(reqs) > 0 {
+			fixed = &FixedPrompt{Goal: clip(goal, 300), Type: "other"}
+		}
 		if fixed != nil {
+			fixed.Requirements = reqs
 			active = fixed.Brief(active)
 			e.emit(Event{Kind: EventPlanReady, Message: fixed.Summary(), Stats: ledger.Stats()})
+			if e.checkpointEnabled() {
+				writeActiveTask(e.cfg.WorkspaceRoot, userGoal, fixed)
+			}
 		}
 		if len(tasks) == 0 {
 			return RunResult{}, errors.New("planner returned no tasks")
@@ -145,7 +159,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	})
 
 	results := make([]TaskResult, 0, len(tasks))
-	gapChecks, replans := 0, 0
+	gapChecks, replans, verifyRuns := 0, 0, 0
 	openGap := "" // what the last completion check found missing
 
 	for idx := 0; idx < len(tasks); idx++ {
@@ -201,7 +215,7 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		}
 		// Stage 3: a failure that could not be split changes the route, so
 		// the steps after it are planned again from the fixed goal.
-		if res.Status == "failed" && !recovered && !locked && fixed != nil && replans < maxReplans && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+		if res.Status == "failed" && !recovered && !locked && fixed != nil && !isVerifyTask(task) && replans < maxReplans && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
 			replans++
 			rest, err := e.replanRest(ctx, ledger, active, results, task, res)
 			if err != nil {
@@ -262,6 +276,16 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				})
 			}
 		}
+		// Phase 2: the plan ends with an end-to-end verification that
+		// observes the success criteria; the completion check then judges
+		// that evidence. After fixes, verification runs again.
+		if !locked && idx == len(tasks)-1 && fixed != nil && fixed.Actionable() && !isVerifyTask(task) && verifyRuns < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks {
+			verifyRuns++
+			v := e.verifyTask(fixed, verifyRuns)
+			tasks = append(tasks, v)
+			e.emit(Event{Kind: EventPlanReady, Message: "end-to-end verification of the success criteria", TaskTotal: len(tasks), Stats: ledger.Stats()})
+			continue
+		}
 		// Out of planned work: before calling it done, check that the results
 		// answer the request. A listing is not a rerun; plan what is missing.
 		if !locked && idx == len(tasks)-1 && gapChecks < maxGapChecks && ledger.Stats().TasksStarted < e.cfg.MaxMicroTasks && (fixed != nil || needsOutcomeCheck(goal, results)) {
@@ -272,9 +296,29 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 			if fixed != nil {
 				checkGoal = active
 			}
-			gap := e.outcomeGap(ctx, ledger, checkGoal, results)
-			openGap = gap
-			if gap != "" {
+			gap := requiredEvidence(goal, results, e.tools.Names())
+			repeated := gap == "" && gapChecks > 1 && repeatsEvidence(results)
+			if repeated {
+				// The last step observed exactly what an earlier one did:
+				// more checking cannot add evidence. For a question the
+				// finding is the answer; for a change the work stays open.
+				gapChecks = maxGapChecks
+				if fixed != nil && !fixed.Actionable() {
+					openGap = ""
+				}
+				e.emit(Event{Kind: EventPlanReady, Message: "the last check repeated earlier evidence; stopping the checks", Stats: ledger.Stats()})
+			} else if gap == "" {
+				gap = e.outcomeGap(ctx, ledger, checkGoal, results)
+			}
+			if !repeated {
+				openGap = gap
+			}
+			if gap == "" && (!repeated || (fixed != nil && !fixed.Actionable())) {
+				// The completion check passed: a planner's earlier "more"
+				// flag is stale and must not mark the run incomplete.
+				more = false
+			}
+			if gap != "" && !repeated {
 				next, _, err := e.planTasks(ctx, ledger, nextSlicePrompt(active, results)+"\nThe request is not met yet. Still missing: "+gap, maxSliceTasks, false)
 				if err != nil {
 					return RunResult{}, err
@@ -336,7 +380,11 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		Stats:     ledger.Stats(),
 	})
 
-	answer, err := e.synthesize(ctx, ledger, goal, results)
+	synthGoal := goal
+	if openGap != "" {
+		synthGoal += "\nCompletion check: NOT met. Missing: " + openGap
+	}
+	answer, err := e.synthesize(ctx, ledger, synthGoal, results)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -664,7 +712,10 @@ func (e *Engine) executeMicroTask(
 	var trace []ToolTraceItem
 	failCount := map[string]int{}
 
-	checklist := readChecklist(e.cfg.WorkspaceRoot)
+	checklist := ""
+	if checklistAllowed(ctx) {
+		checklist = readChecklist(e.cfg.WorkspaceRoot)
+	}
 	for {
 		if _, err := tb.NextStep(); err != nil {
 			return TaskResult{}, err
@@ -1241,13 +1292,20 @@ func (e *Engine) synthesize(ctx context.Context, ledger *budget.Ledger, userGoal
 	var body strings.Builder
 	fmt.Fprintf(&body, "User Goal: %s\n\nCompleted Micro-Task Results:\n", userGoal)
 	for _, r := range results {
-		fmt.Fprintf(&body, "- [%s] %s => %s\n", r.Task.ID, r.Task.Goal, r.Output)
+		fmt.Fprintf(&body, "- [%s] (%s) %s => %s\n", r.Task.ID, r.Status, r.Task.Goal, r.Output)
+		for _, item := range r.ToolTrace {
+			out := item.Output
+			if item.Error != "" {
+				out = "ERROR: " + item.Error
+			}
+			fmt.Fprintf(&body, "    tool %s returned: %s\n", item.Tool, clip(out, 600))
+		}
 	}
 
 	messages := []llm.Message{
 		{
 			Role:    llm.RoleSystem,
-			Content: "Synthesize the completed micro-task results into a direct answer for the user goal. Say a milestone was rerun only when a completed step carried that milestone out. If the source file was empty or missing, say so. .minig/state.json is not the user's milestone list.",
+			Content: "Synthesize the completed micro-task results into a direct answer for the user goal. Report only what the tool outputs show. A step marked failed did not succeed, and a step's goal is what it tried, not what it achieved: never say something was fixed, addressed, works, or passes unless a tool output shows it. If a check found a problem, state the problem and its evidence. If the completion check is not met, say plainly what is not done. Say a milestone was rerun only when a completed step carried that milestone out. If the source file was empty or missing, say so. .minig/state.json is not the user's milestone list.",
 		},
 		{
 			Role:    llm.RoleUser,

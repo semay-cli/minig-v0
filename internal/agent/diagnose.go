@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"regexp"
+	"time"
+
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/semay-cli/minig-v0/internal/tool/builtin"
 	"os"
 	"path/filepath"
 	"strings"
@@ -166,8 +170,33 @@ func (r *authorRun) failureEvidence(stopped string) string {
 			fmt.Fprintf(&b, "package.json scripts: %s\n\n", s)
 		}
 	}
+	if q := keyErrorLine(stopped, r.results); q != "" {
+		// Search before guessing: what others found for this exact error.
+		sctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		hits, err := builtin.WebSearch(sctx, q, 4)
+		cancel()
+		if err == nil && len(hits) > 0 {
+			fmt.Fprintf(&b, "Web search for %q:\n%s\n\n", builtin.SanitizeQuery(q), strings.Join(hits, "\n"))
+		}
+	}
 	if len(r.plan.Tried) > 0 {
 		b.WriteString("Fixes already tried (do not repeat):\n- " + strings.Join(r.plan.Tried, "\n- ") + "\n")
 	}
 	return b.String()
+}
+
+var errorLine = regexp.MustCompile(`(?i)(error|exception|failed|cannot|uncaught)[^\n]{8,}`)
+
+// keyErrorLine picks the error message worth searching: the first error line
+// of the failed steps, else of the stop reason.
+func keyErrorLine(stopped string, results []TaskResult) string {
+	for i := len(results) - 1; i >= 0 && i >= len(results)-6; i-- {
+		if results[i].Status != "failed" {
+			continue
+		}
+		if m := errorLine.FindString(results[i].Output); m != "" {
+			return clip(m, 160)
+		}
+	}
+	return clip(errorLine.FindString(stopped), 160)
 }

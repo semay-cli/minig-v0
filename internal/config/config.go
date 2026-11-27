@@ -55,7 +55,7 @@ func Default() Config {
 		MaxMicroTasks:      24,
 		MaxStepsPerTask:    16,
 		TaskContextTokens:  16384,
-		TotalRunTokens:     32768,
+		TotalRunTokens:     262144,
 		MaxToolOutputBytes: 8 * 1024,
 		LLMTimeout:         45 * time.Second,
 		ToolTimeout:        10 * time.Second,

@@ -93,7 +93,7 @@ python3 examples/python_sre_client.py --base-url http://127.0.0.1:8090
 
 `minig mcp` serves the built-in tool registry over MCP stdio. The previous `--serve`, `--mcp`, and goal-argument CLI flags still work.
 
-Tools that do not need a checkout: `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad`, `think`, `plan`, `postgres`, `list_available_tools`, `get_tool_schema`. A local session also gets file, search, and `git` tools. Writes (`create_file`, `write_file`, `edit_file`, `append_file`, `delete_file`, `mkdir`, `git add` / `commit` / `checkout`, `workspace_terminal`) are registered only with `--write`, or automatically for `minig acp` and `minig mcp`.
+Tools that do not need a checkout: `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `web_search`, `browser_check`, `doc_extract`, `session_scratchpad`, `think`, `plan`, `postgres`, `list_available_tools`, `get_tool_schema`. A local session also gets file, search, `git`, `git_insights`, `sql_analyze`, `log_analyze`, `sys_inspect`, and `graphql`. Writes (`create_file`, `write_file`, `edit_file`, `append_file`, `delete_file`, `mkdir`, `git add` / `commit` / `checkout`, `workspace_terminal`) are registered only with `--write`, or automatically for `minig acp` and `minig mcp`.
 
 ---
 
@@ -312,6 +312,13 @@ A sub-7B model retries inside the current step, then the runtime narrows the wor
 | `delete_file` | Read-write | Remove a regular file inside the workspace |
 | `workspace_terminal` | Read-write | Shell command with the workspace as cwd. Refuses `rm -rf /` and similar |
 | `observability_http`, `log_template_miner`, `sandbox_python`, `alert_dispatch`, `web_fetch`, `doc_extract`, `session_scratchpad` | Headless | Logs, HTTP, Python sandbox, alerts, and a per-run scratchpad |
+| `web_search` | Headless | Search the web for an error or API (DuckDuckGo, or SearXNG via `MINIG_SEARCH_URL`). Paths, user names, and e-mails are removed from the query. `MINIG_WEB_SEARCH=off` disables it |
+| `browser_check` | Headless | Render a URL in headless Chrome (`MINIG_CHROME` overrides the binary). First line `RESULT: PASS` or `RESULT: FAIL` with blank page, uncaught exceptions, failed resources, or missing `expect_text` |
+| `graphql` | Read-only until writes are enabled | `introspect` summarises queries, mutations, entity types, relations, and types that map to database tables (Hasura, PostGraphile, generic); `query` runs a document. Mutations need `allow_mutation` |
+| `log_analyze` | Read-only | Workspace logs, `/var/log`, `MINIG_LOG_DIRS`, `docker:<container>`, or `journal:<unit>`: level counts, top error patterns, stack traces, HTTP status classes, time range; `mode=filter` by level, regex, and time |
+| `git_insights` | Read-only | `overview`, `hotspots`, `churn`, `history`, `coupling`, `largest`, `languages`, `compare`, `pickaxe` |
+| `sql_analyze` | Read-only | Schema from migrations, `.sql`, and `schema.prisma`; SQL embedded in code; issues: string-built SQL, `UPDATE`/`DELETE` without `WHERE`, `SELECT *`, missing primary keys, unindexed foreign keys, undefined or unused tables |
+| `sys_inspect` | Read-only | `ports`, `port` (owner plus HTTP probe), `processes`, `resources`, `docker`, `versions` |
 
 ---
 
