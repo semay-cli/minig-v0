@@ -201,6 +201,18 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				return RunResult{}, err
 			}
 		}
+		if !adapt {
+			// A question about stored data is answered from the live
+			// database. It comes before any web search or other tool.
+			if res, handled, derr := e.answerFromDatabase(ctx, ledger, goal, route.compact); derr != nil {
+				return RunResult{}, derr
+			} else if handled {
+				fixed = &FixedPrompt{Goal: clip(goal, 300), Type: "question", Request: clip(userGoal, 2000)}
+				tracker.sync(active, fixed, nil, 0, res.Tasks)
+				tracker.finish(res.Status, res.Answer, "", fixed)
+				return res, nil
+			}
+		}
 		active += e.resumeNote(goal)
 		limit := maxSliceTasks
 		if adapt {

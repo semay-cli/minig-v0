@@ -70,6 +70,10 @@ minig "How many Go source files are in this repo?"
 
 The goal is not `/agentmd` or `/compact`. `e.history()` returns nil because writes are off, so there is nothing to continue and nothing to relate to: the route is `new`, and no model call was needed to decide it. The terminal prints `[plan] session: new task`.
 
+### Questions about stored data (`internal/agent/dataquery.go`)
+
+Before evidence and planning, `answerFromDatabase` reads the live database structure and asks the model whether the answer is in it. If so, the model chooses the lookups. Go generates and runs the GraphQL requests, joins the rows, and fills the result tables. Details are in [`technical.md`](./technical.md), section 5.1.5.
+
 ### Stage 1 — Evidence (`internal/agent/evidence.go`)
 
 `gatherEvidence` reads the repo rules (`AGENTS.md`, else the head of `README.md`), takes search terms from the goal ("Go", "source", "files"), and scans the workspace for matching file names, definitions, and mentions. There is no quoted error, so there is no web search. The result is the `EVIDENCE_SUMMARY` block, and the terminal prints a line such as `[plan] evidence: rules from README.md; 2 relevant file(s): …`.

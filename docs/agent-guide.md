@@ -133,6 +133,14 @@ Every goal, whether it comes from the terminal, an IDE, or HTTP, goes through fo
   - Anything else is a new task.
 - A request over 800 characters is read part by part, so a requirement in its middle is not dropped.
 
+**Questions about stored data.** You do not name a tool or a table: `can you give me the superuser details, like roles, groups and scopes` is enough. Before any web search or planning, Go reads the structure of the whole live database. The model then decides whether the answer is there. If it is:
+- `find` searches the text columns, and the rest of the database when the chosen tables have no match. `related` follows the real foreign keys, including through groups. Other lookups filter, sort, count, and total.
+- Every GraphQL request is generated from the service's own schema, and values are sent as variables.
+- Go joins the rows, writes the headings, and fills the result tables. The model writes only the short summary and chooses the columns. The answer ends with its source tables and the GraphQL requests.
+- Columns, tables, and JSON fields with names such as `password`, `token`, or `salt` are never shown to the model.
+
+Any other request continues as before.
+
 **Stage 1: evidence.** Before planning, Go collects an `EVIDENCE_SUMMARY`:
 - the related earlier work;
 - the repo rules from `AGENTS.md`, or the README when there is no `AGENTS.md`;
@@ -657,6 +665,25 @@ rows(schema: String!, table: String!, columns: [String!], filters: [FilterInput!
 A filter is `{"column":"id","operator":"GTE","value":1}` and an order is `{"column":"id","direction":"DESC"}`. Operators: `EQ`, `NE`, `LT`, `LTE`, `GT`, `GTE`, `LIKE`, `ILIKE`, `IN`, `IS_NULL`, `IS_NOT_NULL`. In the built-in `rows` action the order argument is `order_by`; in GraphQL it is `orderBy`.
 
 Prefer the built-in actions: their output is shorter, and `describe` includes foreign keys. Planning reads table structure only. Row values go to the model and into the step records under `.minig/`, so name the `columns` you need on tables that hold personal data or secrets.
+
+#### Questions in plain words
+
+A question of up to 800 characters about stored data is answered from the database without naming `db_graphql`:
+
+| You ask | What happens |
+|---|---|
+| `can you give me the superuser details, like roles, groups and scopes` | `find`, then `related` for each kind of detail |
+| `which users have the superadmin scope?` | the same relations, read the other way |
+| `how many users are there in blue_admin, per provider?` | every matching row is read, and Go counts them |
+| `which tables are in shipping_portal?` | the list of tables |
+| `what columns does the bookings table have?` | columns, types, keys, and references |
+
+- **Choosing the schema.** When several schemas have the same tables, the model picks one. The answer names the tables it used and the other schemas that have them. Name a schema to choose it. A follow-up is given the earlier task, so it can keep the same schema; this needs `--write` or an editor.
+- **Relations** come from foreign keys. A link through two link tables counts as belonging only when their names point the same way: `user_groups` then `group_scopes` gives a user the scopes of their groups. When the names point in opposite directions (a user and a group that hold the same scope), the route is not followed, and the answer says so. When the names settle nothing, the heading says "connected to". This relies on link tables being named owner first. It shows what the data says, not what your application enforces, such as `active` or `disabled`.
+- **Limits.** 24 lookups, 500 rows for one lookup, 10,000 rows for a count or total, 200 rows shown per table, and 500 column searches in one `find`. `find` does not search numbers, dates, or JSON. Results known to be cut short are marked as partial, and the run is `incomplete`.
+- **Secrets.** Protection goes by name. It covers columns, tables, and fields inside JSON; a JSON value that cannot be read is hidden. It does not recognise a secret under an ordinary name, such as a settings row whose `value` column holds a password. Restrict those tables in the database service. Direct calls to the `db_graphql` tool do not have this protection.
+- **What is stored.** Rows go to the model. They stay out of the step records, but the first 800 characters of the answer and the search words are saved in `.minig/history.json` when writes are on. The GraphQL requests in the answer contain the values used in filters, such as ids.
+- **Other sources.** The database step is skipped when the request names another tool (such as `read_range`) or a URL on another host or port, or asks for a change. To turn it off, set `MINIG_DB_GRAPHQL_URL=off`. When the service cannot be reached, the request continues without it.
 
 ## 9. Limits and safety
 

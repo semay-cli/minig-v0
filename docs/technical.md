@@ -323,6 +323,26 @@ A malformed tool call (`llm.ErrMalformedToolCall`) fails its step, not the run. 
 
 In tests, `MockProvider.Answer` replies to planning calls without using the response queue.
 
+### 5.1.5 Questions about stored data (`dataquery.go`, `datarelate.go`, `datapresent.go`, `builtin/dbcatalog.go`)
+
+`Run` calls `answerFromDatabase` for new and follow-up requests of up to 800 characters, before evidence, research, and planning. It returns `handled=false`, and the run goes on as usual, when there is no `db_graphql`, the service cannot be read, the request asks for a change or names another tool or URL, or the model says the answer is elsewhere.
+
+| Step | Function | Notes |
+|---|---|---|
+| Structure | `Catalog` | Every table's columns and foreign keys, 25 tables per request (at most 600 tables). The single-table query is generated from the introspected schema and then given aliases. Repeated foreign keys are removed: the live service lists some several times, and the copies once used up the route limit and hid inherited scopes. |
+| Route | `route`, `nameMatches` | `records`, `overview`, `structure`, or `other`, plus up to 8 tables that exist. Shared words between the request and real names are a hint, never a condition. |
+| Describe | `describe` | The picked tables, the link tables between them, and what their foreign keys point to, 16 at first. `next=tables` and a match elsewhere can only add tables while there is room. |
+| Look | `look`, `run` | At most 20 model turns and 24 lookups. Table names come from the reply's schema; Go checks columns, types, and references. An error names what is wrong. A repeated lookup ends the loop once no chosen table is unread. |
+| Find | `find`, `search` | `ILIKE` on each text column of the described tables, then of the others when there is no match. Found rows are not treated as related to anything. |
+| Relate | `related`, `routes`, `linkMeaning` | Direct relations and pairs of link tables; other two-step routes only when there is nothing closer. No route goes up to a shared parent and down again. `owner` reads a link table's direction from its name. The local model called both directions "belongs", so it is not asked. |
+| Count | `summarise`, `measureRows` | The service has no aggregates. Go reads the rows and adds them up exactly (`big.Rat`). An order that does not exist is ignored together with its limit. |
+| Present | `present`, `tables`, `title` | The model returns a summary and column references such as `L1.name`. Go adds headings, joins, and "None." for empty relations. Lookups that are not connected are never put side by side. |
+
+- **Secrets.** `secretColumn` and `secretTable` apply to structure text, reads, filters, sorting, totals, and searches. `page` is the only place rows are read, and it passes each value through `withoutSecrets`, which hides secret fields inside JSON. JSON columns cannot be used in filters.
+- **Key order.** llama.cpp writes keys in schema order, and Go sorts map keys. With sorted keys a lookup had to begin with `columns`, so a reply that began with `next` could never be a lookup. `orderedObject` keeps the order. The planning schemas still use `schemaObject`.
+- **`IN` filters.** The service takes one comma-separated string, so a value that contains a comma is refused.
+- **Tests.** `TestMain` sets `MINIG_DB_GRAPHQL_URL=off` in `agent`, `server`, and `cmd/minig`, so their tests do not use the default database. Two checks of a real service are off by default: `MINIG_LIVE_DB=1 go test ./internal/tool/builtin -run TestLiveCatalog -v` reads primary keys without printing them, and `MINIG_TEST_LIVE_DB=1 MINIG_LIVE_ROUTES="schema.a schema.b" go test ./internal/agent -run TestLiveRoutes -v` reads only structure.
+
 ### 5.2 Planning (`planner.go`)
 
 Every planner call goes through `planWith`. It sends tool names and a one-line description, not JSON schemas, plus the live budget header (`[RUNTIME: tasks_remaining=X/40 | tokens_remaining=…]`) and the working directory. The opening call of a run is `planFirst`: the same call also returns the fixed prompt (`stage1`), gets a project snapshot, and gets `EVIDENCE_SUMMARY`. The model must return one tool per task:

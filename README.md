@@ -305,6 +305,14 @@ Every run goes through four stages. Go collects facts, runs commands, and enforc
 - `/agentmd` inspects the repository: layout, manifests, scripts, Makefile targets, CI steps, configs, tests, and commit style. The model writes or updates `AGENTS.md` from those facts. Any command or path the repository doesn't have is sent back once for repair, then removed.
 - `/compact` saves `COMPACT_CONTEXT` for this session to `.minig/compact_context.md`.
 
+**Questions about stored data.** You do not name a tool or a table: `can you give me the superuser details, like roles, groups and scopes` is enough. Before any web search or planning, Go reads the structure of the whole live database. The model then decides whether the answer is there. If it is:
+- `find` searches the text columns, and the rest of the database when the chosen tables have no match. `related` follows the real foreign keys, including through groups. Other lookups filter, sort, count, and total.
+- Every GraphQL request is generated from the service's own schema, and values are sent as variables.
+- Go joins the rows, writes the headings, and fills the result tables. The model writes only the short summary and chooses the columns. The answer ends with its source tables and the GraphQL requests.
+- Columns, tables, and JSON fields with names such as `password`, `token`, or `salt` are never shown to the model.
+
+Any other request continues as before.
+
 **Stage 1: evidence before planning.** The planner gets an `EVIDENCE_SUMMARY`:
 - the related prior context;
 - the repo rules (`AGENTS.md`, else the README);
