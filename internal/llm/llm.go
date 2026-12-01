@@ -3,7 +3,12 @@ package llm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
+
+// ErrMalformedToolCall means the model answered with a tool call whose
+// arguments are not valid JSON, usually because the reply was cut off.
+var ErrMalformedToolCall = errors.New("malformed tool call")
 
 type Role string
 

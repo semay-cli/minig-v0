@@ -31,6 +31,8 @@ type FixedPrompt struct {
 	Success     []string `json:"success_criteria"`
 	Constraints []string `json:"constraints"`
 	Missing     []string `json:"missing"`
+	// Research are the questions to look up before the plan is final.
+	Research []string `json:"research,omitempty"`
 	// Requirements are every requirement read from a long request, chunk by
 	// chunk, so none is dropped (phase 0).
 	Requirements []string `json:"-"`
@@ -40,7 +42,7 @@ type FixedPrompt struct {
 }
 
 const fixedPromptInstructions = `Before planning, restate the request on its own terms. Judge it only by its own words: it may be a different kind of task from anything earlier.
-Put the restatement first in the JSON as "fixed": {"goal":"the exact end state requested now","type":"question|research|coding|analysis|writing|troubleshooting|data|build|other","done_when":"one objective check that proves the goal is met","success_criteria":["concrete, testable proofs, e.g. the dev server answers, the page renders the login form with no console errors, the query returns rows"],"constraints":["files, commands, or rules the request names"],"missing":["each ambiguity, with the assumption you will make"]}.
+Put the restatement first in the JSON as "fixed": {"goal":"the exact end state requested now","type":"question|research|coding|analysis|writing|troubleshooting|data|build|other","done_when":"one objective check that proves the goal is met","success_criteria":["concrete, testable proofs, e.g. the dev server answers, the page renders the login form with no console errors, the query returns rows"],"constraints":["files, commands, or rules the request names"],"missing":["each ambiguity, with the assumption you will make"],"research":["up to 3 web searches for external facts or library usage the answer depends on, in general terms without hosts, paths, or project names; [] when the project's own files hold the answer"]}.
 Then plan the tasks from the fixed goal, not from the raw wording. Ground the plan in the project snapshot: read the files that matter (package.json, entry points, router, config) before changing them. For an unfamiliar error or library API, plan a web_search before guessing.
 `
 
@@ -62,6 +64,7 @@ func parseFixedPrompt(raw string) *FixedPrompt {
 	f.Success = compactList(f.Success)
 	f.Constraints = compactList(f.Constraints)
 	f.Missing = compactList(f.Missing)
+	f.Research = compactList(f.Research)
 	if f.Goal == "" {
 		return nil
 	}
@@ -171,6 +174,7 @@ var toolHints = []struct {
 }{
 	{regexp.MustCompile(`(?i)\b(page|render|ui|screen|component|console|browser|login form|visible|dom|button|route)\b`), "browser_check"},
 	{regexp.MustCompile(`(?i)\bgraphql\b`), "graphql"},
+	{regexp.MustCompile(`(?i)\b(live database|database schemas?|db schema|tables?|columns?|foreign keys?|rows)\b`), "db_graphql"},
 	{regexp.MustCompile(`(?i)\b(endpoint|api|http|status code|request|response|rest|curl)\b`), "observability_http"},
 	{regexp.MustCompile(`(?i)\b(run|command|server|start|build|test|tsc|npm|go test|compile|install|script|wc -l|lines?)\b`), "workspace_terminal"},
 	{regexp.MustCompile(`(?i)\b(log|logs|stack trace|exception)\b`), "log_analyze"},
@@ -432,7 +436,7 @@ func (f *FixedPrompt) Actionable() bool {
 	return false
 }
 
-var verifyToolNames = []string{"workspace_terminal", "browser_check", "observability_http", "graphql", "postgres", "log_analyze", "sys_inspect", "read_range", "list_dir", "search_text", "glob_files", "file_info"}
+var verifyToolNames = []string{"workspace_terminal", "browser_check", "observability_http", "graphql", "db_graphql", "postgres", "log_analyze", "sys_inspect", "read_range", "list_dir", "search_text", "glob_files", "file_info"}
 
 // verifyTask is the last step of every plan for an actionable request: it
 // observes the success criteria (runs the program, requests the endpoint,

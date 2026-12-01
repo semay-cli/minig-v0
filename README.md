@@ -312,7 +312,17 @@ Every run goes through four stages. Go collects facts, runs commands, and enforc
 - the entry points;
 - a web search for any program error quoted in the request.
 
-**Stage 2: micro-tasks.** Each task names its target and a `done_when` that its own output must show. Go makes these corrections to the plan:
+**Deep planning (writes on).** With `--write` in `local` mode, every new request is planned before anything is written:
+1. **Analyse.** The model sorts the request into `answer`, `change`, or `project`, and splits it into numbered requirements. Text labelled `Done When:` or `Constraints:` is kept word for word.
+2. **Research.** The model's searches run and a relevant page is read for each when one can be. Hosts, ports, and names from your URLs are removed from each search. A project always does research.
+3. **Ground.** Go adds the installed runtimes, whether the named port is free, and the columns of the live tables the model picks with `db_graphql`. It reads structure, never rows.
+4. **Draft, validate, review.** The model returns the architecture, files, dependencies, setup, run command, and checks; a JSON schema fixes the shape. Go rejects plans that cannot work, such as a one-file service, a requirement without a check, a missing dependency file or venv, a system-wide install, a circular import, or a wrong URL or port. A model review can ask for corrections. Planning allows up to 8 rounds without a valid plan, and at most 14 in all.
+
+The plan is saved in `.minig/PLAN.md` and `.minig/blueprint.json`. **If no plan is approved, nothing is written.** The exceptions are the React UI build loop, which has its own milestone plan, and milestone replays, where the file you name is the plan.
+
+A `change` then runs step by step with the approved plan in view. A `project` is built from the plan: one whole file per model call, each setup command as soon as its files exist, then the program is started and every check runs. A browser check reads the real console errors. Failures are repaired at their cause (at most 6 rounds) and all checks run again; a repair cannot change a check or add a package. If another program already uses the port, the run stops without touching it. `continue` resumes the saved plan.
+
+**Stage 2: micro-tasks.** For questions and changes, each task names its target and a `done_when` that its own output must show. Go makes these corrections to the plan:
 - It fills in a `done_when` from the tool when the model leaves it vague.
 - It rebinds an edit step that was given a non-editing tool.
 - It drops commit, push, or deploy steps the request never asked for.
@@ -336,7 +346,7 @@ Done means all of these hold:
 - The project's own build and test commands have run: the end-to-end check forces the ones the request names or implies, and the Verifier builds the changed file types.
 - The answer claims no change that no step made.
 
-Files: `.minig/history.json` (tasks and steps), `.minig/active_task.md` (the current task and its evidence), `.minig/compact_context.md` (`/compact`), and `.minig/state.json` (milestones and the last Verifier verdict). All of them are written only with writes on in `local` mode. See [`docs/agent-guide.md`](./docs/agent-guide.md#31-sessions-slash-commands-and-the-minig-folder).
+Files: `.minig/history.json` (tasks and steps), `.minig/active_task.md` (the current task and its evidence), `.minig/PLAN.md` and `.minig/blueprint.json` (the plan), `.minig/compact_context.md` (`/compact`), and `.minig/state.json` (milestones and the last Verifier verdict). All of them are written only with writes on in `local` mode. See [`docs/agent-guide.md`](./docs/agent-guide.md#31-sessions-slash-commands-and-the-minig-folder).
 
 Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WORKER=1` prints worker replies, and `MINIG_DEBUG_WORKER=2` adds their prompts.
 
@@ -372,6 +382,7 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 | `web_search` | Headless | Search the web for an error or API (DuckDuckGo, or SearXNG via `MINIG_SEARCH_URL`). Paths, user names, and e-mails are removed from the query. `MINIG_WEB_SEARCH=off` disables it |
 | `browser_check` | Headless | Render a URL in headless Chrome (`MINIG_CHROME` overrides the binary). First line `RESULT: PASS` or `RESULT: FAIL` with blank page, uncaught exceptions, failed resources, or missing `expect_text` |
 | `graphql` | Read-only until writes are enabled | `introspect` summarises queries, mutations, entity types, relations, and types that map to database tables (Hasura, PostGraphile, generic); `query` runs a document. Mutations need `allow_mutation` |
+| `db_graphql` | Read-only | Read the live database through its GraphQL service. Actions: `schemas`, `describe`, `rows` (at most 50), `introspect`, `call` (a query generated from the live schema), `query`. Never writes. Configured with `MINIG_DB_GRAPHQL_URL` (default `http://localhost:9500`; `/graphql` is tried when the root is not GraphQL; `off` disables it) and `MINIG_DB_GRAPHQL_AUTH` (the full `Authorization` value; the literal `{PlaceHolder}` is sent until it is set). The model cannot change either, and the value is redacted from output. `--serve` without a workspace has it only when the URL is set |
 | `log_analyze` | Read-only | Workspace logs, `/var/log`, `MINIG_LOG_DIRS`, `docker:<container>`, or `journal:<unit>`: level counts, top error patterns, stack traces, HTTP status classes, time range; `mode=filter` by level, regex, and time |
 | `git_insights` | Read-only | `overview`, `hotspots`, `churn`, `history`, `coupling`, `largest`, `languages`, `compare`, `pickaxe` |
 | `sql_analyze` | Read-only | Schema from migrations, `.sql`, and `schema.prisma`; SQL embedded in code; issues: string-built SQL, `UPDATE`/`DELETE` without `WHERE`, `SELECT *`, missing primary keys, unindexed foreign keys, undefined or unused tables |
@@ -409,7 +420,7 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 ### Environment Variables
 
 All settings can be specified via environment variables:
-`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_RETRIES`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
+`LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_DB_GRAPHQL_URL`, `MINIG_DB_GRAPHQL_AUTH`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_RETRIES`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
 
 ---
 

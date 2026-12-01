@@ -109,6 +109,8 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_MAX_RETRIES` | | Retries of the same tool inside one step (0–5, default 2) |
 | `MINIG_MAX_AUTHOR_PASSES` | | Passes of a planned UI build before it returns (0 = until done or cancelled) |
 | `MINIG_MCP_SERVERS` | `--mcp` | Extra external MCP servers, separated by `;` |
+| `MINIG_DB_GRAPHQL_URL` | | Database service for `db_graphql` (default `http://localhost:9500`; `off` disables it) |
+| `MINIG_DB_GRAPHQL_AUTH` | | The full `Authorization` value for that service. Until it is set, the literal `{PlaceHolder}` is sent |
 | `MINIG_WEB_SEARCH` | | `off` disables `web_search` and the error lookup before planning |
 | `MINIG_SEARCH_URL` | | A SearXNG instance for `web_search` instead of DuckDuckGo |
 | `MINIG_DEBUG_PLAN` | | `1` prints raw plans and step-check verdicts on stderr |
@@ -138,7 +140,17 @@ Every goal, whether it comes from the terminal, an IDE, or HTTP, goes through fo
 - the entry points;
 - a web search for a program error quoted in the request.
 
-**Stage 2: plan.** One model call restates the request (goal, type, `done_when`, success criteria, constraints, assumptions) and plans the next three actions. Each task names one tool, its exact target, and a `done_when` that its own output must show. Go then corrects the plan:
+**Deep planning (writes on).** With `--write` in `local` mode, every new request is planned before anything is written:
+1. **Analyse.** The model sorts the request into `answer`, `change`, or `project`, and splits it into numbered requirements. Text labelled `Done When:` or `Constraints:` is kept word for word.
+2. **Research.** The model's searches run and a relevant page is read for each when one can be. Hosts, ports, and names from your URLs are removed from each search. A project always does research.
+3. **Ground.** Go adds the installed runtimes, whether the named port is free, and the columns of the live tables the model picks with `db_graphql`. It reads structure, never rows.
+4. **Draft, validate, review.** The model returns the architecture, files, dependencies, setup, run command, and checks; a JSON schema fixes the shape. Go rejects plans that cannot work, such as a one-file service, a requirement without a check, a missing dependency file or venv, a system-wide install, a circular import, or a wrong URL or port. A model review can ask for corrections. Planning allows up to 8 rounds without a valid plan, and at most 14 in all.
+
+The plan is saved in `.minig/PLAN.md` and `.minig/blueprint.json`. **If no plan is approved, nothing is written.** The exceptions are the React UI build loop, which has its own milestone plan, and milestone replays, where the file you name is the plan.
+
+A `change` then runs step by step with the approved plan in view. A `project` is built from the plan: one whole file per model call, each setup command as soon as its files exist, then the program is started and every check runs. A browser check reads the real console errors. Failures are repaired at their cause (at most 6 rounds) and all checks run again; a repair cannot change a check or add a package. If another program already uses the port, the run stops without touching it. `continue` resumes the saved plan.
+
+**Stage 2: steps.** Without writes, one model call restates the request and plans the next three actions; if it asks for research, that runs first and the actions are planned again. With writes, the analysis above is the restatement. Each task names one tool, its exact target, and a `done_when` that its own output must show. Go then corrects the plan:
 - a task that names two or three tools is split into a chain;
 - an edit step bound to a non-editing tool gets `edit_file`;
 - an empty or vague `done_when` is replaced;
@@ -216,6 +228,8 @@ The `.minig/` folder exists only when writes are on (`--write`, `acp`, `mcp`) in
 |---|---|---|
 | `history.json` | every run | Up to 40 tasks: request, restatement, steps with status and result, files changed, decisions, open issues, answer |
 | `active_task.md` | every planned run | The current task's restatement, request, and evidence. It replaces the previous one |
+| `PLAN.md`, `blueprint.json` | every change or project | The latest plan, readable and as data, with the state of each step and check |
+| `server.log` | project checks | Output of the program under test |
 | `compact_context.md` | `/compact` | The last session summary |
 | `state.json` | every run | Goal hash, completed and pending milestones, the last Verifier verdict (read by `/plan`, `/verify`, `/resume`) |
 | `plan.json`, `log/` | UI build loop | The milestone plan and the prompts and replies of each authoring call |
@@ -611,6 +625,7 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 | `sql_analyze` | always | Schema from migrations, `.sql`, and `schema.prisma`; SQL in code; string-built SQL, `UPDATE`/`DELETE` without `WHERE`, missing keys and indexes |
 | `log_analyze` | always | Workspace logs, `/var/log`, `MINIG_LOG_DIRS`, `docker:<container>`, `journal:<unit>`: levels, top errors, stack traces, HTTP status classes; `mode=filter` |
 | `sys_inspect` | always | `ports`, `port`, `processes`, `resources`, `docker`, `versions` |
+| `db_graphql` | always, except headless without a URL | Read the live database through its GraphQL service. Actions: `schemas`, `describe`, `rows` (at most 50), `introspect`, `call` (a query generated from the live schema), `query`. Never writes. Configured with `MINIG_DB_GRAPHQL_URL` (default `http://localhost:9500`; `/graphql` is tried when the root is not GraphQL; `off` disables it) and `MINIG_DB_GRAPHQL_AUTH` (the full `Authorization` value; the literal `{PlaceHolder}` is sent until it is set). The model cannot change either, and the value is redacted from output. `--serve` without a workspace has it only when the URL is set |
 | `graphql` | always | `introspect` (queries, mutations, types that map to tables) or `query`. Mutations need `allow_mutation` and writes |
 | `create_file`, `mkdir` | `--write`, or `acp` / `mcp` | Create a file that must not already exist, or create a directory |
 | `write_file`, `edit_file`, `append_file`, `delete_file` | `--write`, or `acp` / `mcp` | Overwrite, patch, append, or remove a file inside the workspace |
@@ -620,6 +635,28 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 `acp` routes the file and terminal tools through the IDE when the IDE says it can handle them.
 
 ---
+
+### Database service (`db_graphql`)
+
+The service's schema can be browsed at `http://localhost:9500/graphiql`; requests go to `http://localhost:9500/graphql`. `db_graphql` introspects that schema and generates its queries from it. The same data is available through a built-in action or through `action=query`:
+
+| Need | Built-in arguments | GraphQL for `action=query` |
+|---|---|---|
+| Schemas and tables (add `"refresh":true` after a migration) | `{"action":"schemas"}` | `query { schemas { name tables { name kind } } }` |
+| Table details | `{"action":"describe","schema":"public","table":"users"}` | `query { table(schema: "public", name: "users") { columns { name dataType nullable primaryKey } } }` |
+| Records | `{"action":"rows","schema":"public","table":"users","columns":["id"],"limit":20,"offset":0}` | `query { rows(schema: "public", table: "users", limit: 20, offset: 0) { columns { name dataType } rows { fields { name value isNull } } } }` |
+
+The service has these three operations:
+
+```graphql
+schemas(refresh: Boolean)
+table(schema: String!, name: String!)
+rows(schema: String!, table: String!, columns: [String!], filters: [FilterInput!], orderBy: [OrderByInput!], limit: Int, offset: Int)
+```
+
+A filter is `{"column":"id","operator":"GTE","value":1}` and an order is `{"column":"id","direction":"DESC"}`. Operators: `EQ`, `NE`, `LT`, `LTE`, `GT`, `GTE`, `LIKE`, `ILIKE`, `IN`, `IS_NULL`, `IS_NOT_NULL`. In the built-in `rows` action the order argument is `order_by`; in GraphQL it is `orderBy`.
+
+Prefer the built-in actions: their output is shorter, and `describe` includes foreign keys. Planning reads table structure only. Row values go to the model and into the step records under `.minig/`, so name the `columns` you need on tables that hold personal data or secrets.
 
 ## 9. Limits and safety
 
@@ -655,6 +692,9 @@ File tools resolve every path under the workspace root and reject symlink escape
 | Edits do not appear in `minig acp` | The IDE client did not advertise `fs.writeTextFile`, or it denied the write. Check the editor permission prompt. |
 | `Completion check: NOT met` in the answer | A check failed: nothing changed, a requested test is missing, a step's `done_when` was not met, or the answer claimed a change no step made. The line says which. Send `continue` to resume from the first unfinished step. |
 | `Stopped at the step limit (40)` | The run used every step. Send `continue`, or raise `--max-tasks` / `MINIG_MAX_MICRO_TASKS` (up to 80). |
+| `Nothing was written, because no plan was approved` | The last plan and its problems are in the answer and `.minig/PLAN.md`. If the first line says `planning stopped in round …`, the model server failed or restarted, or the token budget ran out. Run it again, or say more in the request, for example with `Done When:` and `Constraints:`. |
+| `port … is already used by another program` | Free the port or name another one, then say `continue`. minig never stops a program it did not start. |
+| `refused the Authorization header` | Set `MINIG_DB_GRAPHQL_AUTH` to the full header value, then restart minig. |
 | `continue` starts a new task instead of resuming | No unfinished task is recorded. History is written only with writes on in `local` mode; a CLI run needs `--write`. |
 | The agent made a commit you did not ask for | Rebuild: commit, push, tag, deploy, and pull-request steps are now dropped unless the request asks for them. |
 | Old behavior in the IDE after an update | The editor still runs the old `minig acp` process. Restart the agent server. |

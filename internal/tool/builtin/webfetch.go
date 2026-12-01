@@ -163,3 +163,12 @@ func min(a, b int) int {
 	}
 	return b
 }
+
+// ReadPage fetches one public page as text for callers outside the tool loop.
+func ReadPage(ctx context.Context, rawURL string) (string, error) {
+	raw, err := json.Marshal(map[string]any{"url": rawURL, "max_bytes": 128 * 1024})
+	if err != nil {
+		return "", err
+	}
+	return (&webFetchTool{}).Execute(ctx, raw)
+}

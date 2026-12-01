@@ -15,6 +15,10 @@ type MockProvider struct {
 	Responses []ChatResponse
 	Requests  []ChatRequest
 	TokenFn   func(messages []Message, tools []ToolSpec) int
+	// Answer, when set, replies to the requests it recognises without using
+	// the queue. Those requests are kept in Answered, not in Requests.
+	Answer   func(m *MockProvider, req ChatRequest) (ChatResponse, bool)
+	Answered []ChatRequest
 }
 
 func (m *MockProvider) CheckHealth(ctx context.Context) error {
@@ -57,6 +61,12 @@ func (m *MockProvider) Chat(ctx context.Context, req ChatRequest) (ChatResponse,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.Answer != nil {
+		if resp, ok := m.Answer(m, req); ok {
+			m.Answered = append(m.Answered, req)
+			return resp, nil
+		}
+	}
 	m.Requests = append(m.Requests, req)
 	if len(m.Responses) == 0 {
 		return ChatResponse{}, errors.New("mock provider has no queued responses")

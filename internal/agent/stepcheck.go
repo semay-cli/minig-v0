@@ -37,10 +37,10 @@ var runtimeClaim = regexp.MustCompile(`(?i)\b(render(?:s|ed)?|responds?|returns?
 
 // observingTools produce output a judge must read; reads and writes are
 // checked by their own success and by the verifier.
-var observingTools = map[string]bool{"workspace_terminal": true, "observability_http": true, "browser_check": true, "graphql": true, "postgres": true, "sql_analyze": true, "log_analyze": true, "sys_inspect": true, "web_fetch": true, "sandbox_python": true, "workspace_code": true, "git": true}
+var observingTools = map[string]bool{"workspace_terminal": true, "observability_http": true, "browser_check": true, "graphql": true, "db_graphql": true, "postgres": true, "sql_analyze": true, "log_analyze": true, "sys_inspect": true, "web_fetch": true, "sandbox_python": true, "workspace_code": true, "git": true}
 
 // runtimeTools observe a running program.
-var runtimeTools = map[string]bool{"observability_http": true, "browser_check": true, "graphql": true, "postgres": true, "web_fetch": true, "sys_inspect": true}
+var runtimeTools = map[string]bool{"observability_http": true, "browser_check": true, "graphql": true, "db_graphql": true, "postgres": true, "web_fetch": true, "sys_inspect": true}
 
 // defaultDoneWhen gives a step without an observable done_when one that
 // names what its tool must show.
@@ -63,7 +63,7 @@ func defaultDoneWhen(task MicroTask) string {
 		return "the file change is written without error"
 	case "read_range", "list_dir", "search_text", "glob_files", "file_info":
 		return "the output shows what the next step needs"
-	case "graphql", "postgres":
+	case "graphql", "db_graphql", "postgres":
 		return "the query returns data without errors"
 	}
 	return task.DoneWhen
@@ -829,7 +829,8 @@ func (e *Engine) editGuard(ctx context.Context, res TaskResult) string {
 			}
 		case ".py":
 			if out, err := runQuiet(ctx, root, "python3", "-m", "py_compile", p); err != nil {
-				problems = append(problems, firstLine(bestErrorLine(out)+" "+out))
+				// The whole message: it quotes the line that is wrong.
+				problems = append(problems, clip(out, 500))
 			}
 		}
 	}

@@ -37,6 +37,15 @@ func RegisterHeadless(reg *tool.Registry) error {
 	if err := registerShared(reg); err != nil {
 		return err
 	}
+	// Without a workspace the server may face other machines, so the database
+	// service is only exposed when it was configured on purpose.
+	if strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_URL")) != "" {
+		if db := newDBGraphQLTool(); db != nil {
+			if err := reg.Register(db); err != nil {
+				return err
+			}
+		}
+	}
 	return reg.Register(&postgresTool{allowWrite: pgWritesFromEnv()})
 }
 
@@ -96,6 +105,9 @@ func RegisterAll(reg *tool.Registry, ws *safety.Workspace, allowWrite bool) erro
 		&logAnalyzeTool{ws: ws},
 		&sysInspectTool{root: ws.Root()},
 		&graphqlTool{allowWrite: allowWrite},
+	}
+	if db := newDBGraphQLTool(); db != nil {
+		tools = append(tools, db)
 	}
 	if allowWrite {
 		tools = append(tools,

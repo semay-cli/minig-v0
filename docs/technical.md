@@ -193,8 +193,13 @@ goal
   STAGE 1 — evidence
        gatherEvidence                   COMPACT_CONTEXT, AGENTS.md or README, code search,
                                         related tests, entry points, web search for a quoted error
-  STAGE 2 — fixed prompt and micro-tasks
-       planFirst                        one call: "fixed" restatement + up to 3 tasks
+  STAGE 2 — plan before act (5.1.4)
+       writes on:  analyse, research     requirements, scope, web pages
+                   deepPlan              change or project: no approved plan → stop
+                   buildFromPlan         project: build, check, return
+                   planWith              change or answer: up to 3 tasks
+       read-only:  planFirst             "fixed" restatement + up to 3 tasks;
+                                         planned again if it asks for research
          splitAtomic, dropUnaskedWork, bindEditTools, defaultDoneWhen, orderDAG
        imperativeChange                 "fix/add/change…" wording forces type=coding
        writeActiveTask                  .minig/active_task.md
@@ -279,6 +284,44 @@ The completion check refuses to call a change request done when:
 A stale `noChangeGap` or `noTestGap` is cleared when a later step did that work.
 
 `RunWithConfig` is the HTTP and schema entry. It appends `context_data` to the goal text, stores that JSON on the context with `builtin.WithRunContextData` (so `sandbox_python` can write `context.json`), and if `allowed_tools` is non-empty replaces the registry with `Registry.Subset`. After `Run`, it concatenates each task’s `ToolTrace` and, when `response_schema` is set, calls `enforceSchema`.
+
+### 5.1.4 Stage 2: deep planning and project builds (`deepplan.go`, `blueprint.go`, `planschema.go`, `buildplan.go`)
+
+This runs when `checkpointEnabled()` is true, for new and follow-up requests. The React UI loop, milestone replays, and `continue` branch off earlier. Planning calls (`planCall`) spend tokens but no micro-tasks.
+
+| Step | Function | Notes |
+|---|---|---|
+| Analyse | `analyse`, `statedRequirements` | Labelled `Done When:` and `Constraints:` text replaces the model's paraphrase. The request's own words outrank a wrong scope label. An unreadable reply still leads to a plan. |
+| Research | `research`, `publicQuery`, `isPublicPage` | At most 3 searches, each reading up to one page. Private names are removed from queries, and pages on private hosts are not opened. Prompts mark web text as reference, not instructions. |
+| Ground | `machineFacts`, `databaseContext` | Runtimes, port state, and up to 8 live tables the model picks through `db_graphql` (structure only), plus the tables their foreign keys point to (14 in all). `namedSchema` narrows the list to a schema the request names. |
+| Draft | `draftBlueprint`, `blueprintFormat` | At most 8 rounds without a valid plan; each review allows 8 more, up to 14 in all. The reply's JSON schema only allows existing requirement ids. If the same problems come back, the temperature is raised. |
+| Validate | `blueprint.findProblems` | Facts only, with design and check problems kept apart. A plan with problems is never approved. |
+| Order | `orderPlan`, `applyOrder` | When the files depend on each other in a circle, the model is asked only for their order, at most 3 times per round. Links that point forward are turned around. If there is no usable order, the cycle stays a validation problem. |
+| Checks | `planChecks`, `checksFormat` | When only the checks are wrong, only they are planned again, at most 3 times per round. The schema requires one check per requirement id. A page URL in the requirement fixes the browser check and its URL, and a venv constraint needs a command. Identical checks are joined. `pageFacts` tells every design and file prompt that a page URL must serve HTML. |
+| Review | `reviewBlueprint` | It can ask for changes at most twice, and not after the last round. If there is no usable verdict, the run says so and relies on validation. |
+
+`deepPlan` returns `errPlanRejected` for a change or a project whose plan was not approved, and `Run` ends as `incomplete` with nothing written. A change's approved plan reaches every later planner call through `withPlanDigest`.
+
+`buildFromPlan` follows `units()`: a setup command runs as soon as the files it needs exist, and files follow their dependencies. `writeFile` asks for one whole file (up to 4096 tokens, up to 5 tries). `contentProblems` reports everything wrong with a file at once, before it is stored, and each retry also sees the earlier problems (`withEarlierProblems`). Python files are told which packages are installed (`importable`). A `requirements*.txt` reply may come without a code block if it holds only package names (`plainRequirements`). It rejects cut-off replies, files that do not parse, and credentials embedded in URLs, and it stores files through `write_file`. A setup command that times out is tried once more before any repair. `runChecks` starts the program (`.minig/server.log`) and runs every check:
+- Exit codes, HTTP status, and page errors decide first. The model may then judge whether the output shows the requirement.
+- Chrome logs every console message as `INFO`, so `builtin.ConsoleErrors` reads their real level over the DevTools pipe. They fail the check when the request is about console errors.
+- `pycheck.go` checks Python facts. At plan time, programs run from the venv must come from a planned dependency (`missingPrograms`). Each written file may only import modules the venv or the plan has (`unresolvedImports`). Before the program starts, every planned module is imported on its own (`loadModules`), which runs its top-level code. When the plan uses live tables, a model may only map those tables, and no file may create or drop tables (`tableProblem`). Column names are not checked.
+- When a request works with data and names a live schema, at least one of that schema's tables must be picked. Only existing tables can be picked (`tablesFormat`).
+- A browser check first requires `text/html`, because a browser shows raw JSON as text without an error. One check may prove at most 3 requirements, and a venv constraint needs a command check.
+- `cleanRepair` holds repair commands to the plan's rules, and a repair cannot change a check or repeat an earlier repair. When a Python traceback names project files (`projectFrames`), the repair must change a file or the start command. A failed setup command can only be replaced by one that still runs one of the same programs (`samePurpose`).
+- Package names are a supply-chain risk, because models make them up. `plancommands.go` limits what a project build may run:
+  - A repair may only create the venv, create folders, or install from the dependency file (`onlyKnownSteps`, matched as a whole). An install cannot be combined with anything else. This replaced a list of forbidden forms after a live run appended a package to `requirements.txt` with `echo` and then installed from that file.
+  - Planned commands may not write, copy, or download files, contain credentials, or start programs indirectly (`commandProblem`).
+  - `refuseCommand` applies these rules again right before each command runs, including for resumed plans. Before an install it also compares `requirements*.txt` and `package.json` on disk with the approved plan (`unplannedOnDisk`), and refuses nested requirement files, other indexes, direct downloads, and npm install scripts.
+  - `pip install .` and other installers, such as poetry and uv, are refused.
+  - Limits: this is not a sandbox. Planned code and checks run with the user's rights. `commandProblem` is a pattern list and can be evaded. Nothing checks that an approved package, what it depends on, or a lock file is trustworthy. These rules cover project builds, not the step loop of a change.
+- A port that is already in use blocks the run; only processes this run started are stopped.
+
+`patientProvider` (`patience.go`) wraps every model call of the engine. When the model server is restarting or loading (503, refused, reset), the call waits up to 4 minutes for it to be healthy and is then repeated, at most 3 times. A timeout is not repeated. The model may differ after a restart; minig does not check.
+
+A malformed tool call (`llm.ErrMalformedToolCall`) fails its step, not the run. Steps that can edit files get 4096 output tokens instead of 768.
+
+In tests, `MockProvider.Answer` replies to planning calls without using the response queue.
 
 ### 5.2 Planning (`planner.go`)
 

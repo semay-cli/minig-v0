@@ -74,6 +74,8 @@ The goal is not `/agentmd` or `/compact`. `e.history()` returns nil because writ
 
 `gatherEvidence` reads the repo rules (`AGENTS.md`, else the head of `README.md`), takes search terms from the goal ("Go", "source", "files"), and scans the workspace for matching file names, definitions, and mentions. There is no quoted error, so there is no web search. The result is the `EVIDENCE_SUMMARY` block, and the terminal prints a line such as `[plan] evidence: rules from README.md; 2 relevant file(s): …`.
 
+> **With writes on**, new requests first go through `deepplan.go` (analyse and research; for a change or project, also ground, draft, validate, and review). See `docs/technical.md` 5.1.4. This example is a read-only run.
+
 ### Stage 2 — Plan (`internal/agent/planner.go → planFirst`)
 
 `engine.Run()` calls `planFirst()`. The planner sends **two messages** to the LLM:
@@ -554,6 +556,8 @@ The planner sees the earlier task's changed files, decisions, and open issues wi
 | Evidence | `internal/agent/evidence.go → gatherEvidence` | `EVIDENCE_SUMMARY`: prior context, conventions, ranked file hits, tests, entry points, web search for a quoted error. |
 | Fixed prompt | `internal/agent/stages.go → FixedPrompt` | The restatement every later prompt plans from. `imperativeChange` keeps change requests actionable. |
 | Budget ledger | `internal/budget/budget.go` | `Ledger` tracks run-wide tokens. `TaskBudget` tracks per-task steps. Both use mutexes so a future concurrent executor would be safe. |
+| Deep planning | `internal/agent/deepplan.go`, `blueprint.go`, `planschema.go` | Writes on: requirements, research, facts, and a plan that must pass validation before anything is written |
+| Project build | `internal/agent/buildplan.go` | Writes the planned files, runs setup, starts the program, observes every check, and repairs failures |
 | Planning | `internal/agent/planner.go → planFirst / planWith` | Sends a minimal prompt (no tool schemas, just a one-line index) plus the runtime header, snapshot, and evidence. Parses JSON with `extractJSONObject` (handles markdown fences). `splitAtomic` makes one-tool steps; `dropUnaskedWork`, `bindEditTools`, `defaultDoneWhen` correct the plan; `orderDAG` topological sort. |
 | Task prompt construction | `internal/agent/state.go → renderTaskPrompt` | Builds a fresh prompt every step from scratch. No chat history is carried. Only the `last_observation` from the previous tool call is included. `dependencyArtifacts` injects the artifact of each declared dependency; `failure_evidence` carries a fix step's error report. |
 | Edit file view | `internal/agent/stepcheck.go → editTargets` | Puts the current content (or a window) of the file an edit step changes into its prompt. |

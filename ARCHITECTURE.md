@@ -19,6 +19,10 @@ minig-v0/
 │   │   ├── session.go       # Stage 0: history.json, continue/related/new routing, /compact
 │   │   ├── agentmd.go       # /agentmd: repo facts → grounded AGENTS.md
 │   │   ├── evidence.go      # Stage 1: EVIDENCE_SUMMARY before planning
+│   │   ├── deepplan.go      # Stage 2: analyse, research, ground, draft, review
+│   │   ├── blueprint.go     # the plan, its validation, order, and PLAN.md
+│   │   ├── planschema.go    # JSON schemas for planning replies; the user's own requirements
+│   │   ├── buildplan.go     # builds, checks, and repairs an approved project
 │   │   ├── planner.go       # Stage 2: schema-less planning, plan corrections, Kahn's topo-sort
 │   │   ├── stages.go        # Fixed prompt, re-planning, end-to-end verify step, long-request ingestion
 │   │   ├── stepcheck.go     # Stage 3: done_when checks, edit guard, fix-then-retry, completion gates
@@ -79,7 +83,8 @@ The `agent.Engine` coordinates 6 sequential stages to transform a high-level use
 > |---|---|---|
 > | **0. Commands & sessions** | `/agentmd`, `/compact`; `.minig/history.json`; continue / follow-up / new routing | before Stage 1 |
 > | **1. Evidence** | `EVIDENCE_SUMMARY`: prior context, `AGENTS.md`, code search, tests, entry points, web search for a quoted error | before Stage 2 |
-> | **2. Fixed prompt & plan** | restatement (`goal`, `type`, `done_when`, criteria), up to 3 steps per call, plan corrections (no unasked commits, edit tools, `done_when`) | Stages 2–3 |
+> | **2. Deep plan** (writes on) | analysis, research, machine and database facts, then draft, validation, and review; no approved plan means nothing is written (`deepplan.go`, `blueprint.go`, `planschema.go`); projects are built and checked by `buildplan.go` | Stages 2–3 |
+> | **2. Steps** | restatement (`goal`, `type`, `done_when`, criteria), up to 3 steps per call, plan corrections (no unasked commits, edit tools, `done_when`) | Stages 2–3 |
 > | **3. Execute, verify, fix** | per-step `done_when` checks, edit guard, fix-then-retry with the real error, completion gates, Verifier | Stages 4–6 |
 
 ```

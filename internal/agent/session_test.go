@@ -47,6 +47,35 @@ func noWeb(t *testing.T) *[]string {
 	return &queries
 }
 
+// answerPlanning answers the planning calls that come before the first
+// planner slice. The analysis repeats the "fixed" restatement of the next
+// queued reply, so each test still states its task in one place.
+func answerPlanning(mock *llm.MockProvider) *llm.MockProvider {
+	mock.Answer = func(m *llm.MockProvider, req llm.ChatRequest) (llm.ChatResponse, bool) {
+		switch req.Messages[0].Content {
+		case analysisSystemPrompt:
+			fixed := &FixedPrompt{Goal: "carry out the request", Type: "other", DoneWhen: "it is carried out"}
+			if len(m.Responses) > 0 {
+				if f := parseFixedPrompt(m.Responses[0].Content); f != nil {
+					fixed = f
+				}
+			}
+			scope := scopeAnswer
+			if fixed.Actionable() {
+				scope = scopeChange
+			}
+			raw, _ := json.Marshal(map[string]any{"goal": fixed.Goal, "type": fixed.Type, "done_when": fixed.DoneWhen, "scope": scope})
+			return llm.ChatResponse{Content: string(raw)}, true
+		case blueprintSystemPrompt:
+			return llm.ChatResponse{Content: `{"architecture":["edit in place"],"files":[{"path":"version.txt","purpose":"holds the version of the project"}],"checks":[{"requirements":["R1"],"type":"command","target":"cat version.txt"}]}`}, true
+		case reviewPlanSystemPrompt:
+			return llm.ChatResponse{Content: `{"approved":true}`}, true
+		}
+		return llm.ChatResponse{}, false
+	}
+	return mock
+}
+
 func seedHistory(t *testing.T, root string, h taskHistory) {
 	t.Helper()
 	raw, _ := json.Marshal(h)
@@ -130,6 +159,7 @@ func TestRelatedFollowUpGetsCompactContext(t *testing.T) {
 		{Content: "v0.1.0"},
 		{Content: `{"done":true,"missing":""}`},
 	}}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -166,6 +196,7 @@ func TestUnrelatedTaskStartsFresh(t *testing.T) {
 		{Content: "None."},
 		{Content: `{"done":true,"missing":""}`},
 	}}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -194,6 +225,7 @@ func TestRelationAskedWhenWordingRefersBack(t *testing.T) {
 		{Content: "Token expiry is not checked."},
 		{Content: `{"done":true,"missing":""}`},
 	}}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -420,6 +452,7 @@ func TestFailedEditIsRetriedWithTheFileAsItIs(t *testing.T) {
 		{Content: `{"confirmed":true,"evidence":"v0.2.0"}`},
 		{Content: "version.txt now says v0.2.0."},
 	}}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)

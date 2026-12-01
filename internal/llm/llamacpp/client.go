@@ -369,7 +369,7 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 			rawArgs = "{}"
 		}
 		if !json.Valid([]byte(rawArgs)) {
-			return llm.ChatResponse{}, fmt.Errorf("tool call %q has invalid JSON arguments", name)
+			return llm.ChatResponse{}, fmt.Errorf("%w: tool call %q has invalid JSON arguments", llm.ErrMalformedToolCall, name)
 		}
 		id := strings.TrimSpace(tc.ID)
 		if id == "" {

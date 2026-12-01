@@ -44,12 +44,15 @@ func NewEngine(cfg config.Config, provider llm.Provider, tools *tool.Registry, o
 	if tools == nil {
 		return nil, errors.New("tool registry must not be nil")
 	}
-	return &Engine{
+	e := &Engine{
 		cfg:      cfg,
-		provider: provider,
 		tools:    tools,
 		observer: observer,
-	}, nil
+	}
+	e.provider = &patientProvider{Provider: provider, emit: func(msg string) {
+		e.emit(Event{Kind: EventPlanReady, Message: msg})
+	}}
+	return e, nil
 }
 
 // Run executes the full micro-task pipeline for userGoal under strict token and step budgets.
@@ -159,6 +162,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		rec := route.resume
 		tasks, prior = resumeTasks(rec)
 		active, fixed = firstNonEmpty(rec.Brief, rec.Request), rec.Fixed
+		if plan, ok := loadBlueprint(e.cfg.WorkspaceRoot, rec.ID); ok {
+			// An approved project resumes from its plan, not from new steps.
+			if fixed == nil {
+				fixed = &FixedPrompt{Goal: plan.Goal, Type: "build", Request: clip(plan.Request, 2000)}
+			}
+			e.emit(Event{Kind: EventPlanReady, Message: "resuming the approved plan in .minig/" + planDocName, Stats: ledger.Stats()})
+			return e.buildFromPlan(ctx, ledger, plan, fixed, tracker)
+		}
 		if len(tasks) == 0 {
 			open := strings.Join(rec.Open, "; ")
 			if open == "" {
@@ -200,9 +211,50 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 		// a quoted error.
 		ev = e.gatherEvidence(ctx, userGoal, route.compact)
 		e.emit(Event{Kind: EventPlanReady, Message: ev.describe(), Stats: ledger.Stats()})
-		// Stage 2: restate the request, then plan micro-tasks from the
-		// restatement and the evidence.
-		tasks, more, fixed, err = e.planFirst(ctx, ledger, active, limit, ev.Summary())
+		// Stage 2: understand the request, look up what must be known, and
+		// plan. Nothing may be written before this ends.
+		if e.checkpointEnabled() {
+			a := e.analyse(ctx, ledger, userGoal, reqs, ev.Summary())
+			fixed = &a.FixedPrompt
+			e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("analysis (%s): %d requirement(s) to prove", a.Scope, len(a.Items)), Stats: ledger.Stats()})
+			notes := e.research(ctx, ledger, a.Research, userGoal)
+			background := ev.Summary()
+			if text := researchText(notes, 2400); text != "" {
+				background += "\n" + text
+			}
+			if a.Scope != scopeAnswer {
+				taskID := ""
+				if tracker.ok() {
+					taskID = tracker.rec.ID
+				}
+				plan, issues, perr := e.deepPlan(ctx, ledger, a, notes, userGoal, taskID, ev.Summary())
+				if errors.Is(perr, errPlanRejected) {
+					// No approved plan, no code.
+					answer := "Nothing was written, because no plan was approved. What stopped it, and what is still wrong with the last plan (.minig/" + planDocName + "):\n- " + strings.Join(issues, "\n- ")
+					tracker.finish("incomplete", answer, "an approved plan", fixed)
+					return RunResult{Status: "incomplete", Answer: answer, Stats: ledger.Stats()}, nil
+				}
+				if perr != nil {
+					return RunResult{}, perr
+				}
+				if plan.Scope == scopeProject {
+					e.emit(Event{Kind: EventPlanReady, Message: fixed.Summary(), Stats: ledger.Stats()})
+					writeActiveTask(e.cfg.WorkspaceRoot, userGoal, fixed, ev.Summary())
+					return e.buildFromPlan(ctx, ledger, plan, fixed, tracker)
+				}
+				ctx = withPlanDigest(ctx, plan.digest())
+			}
+			tasks, more, _, err = e.planWith(ctx, ledger, fixed.Brief(active), limit, true, false, background)
+		} else {
+			tasks, more, fixed, err = e.planFirst(ctx, ledger, active, limit, ev.Summary())
+			if err == nil && fixed != nil && len(fixed.Research) > 0 {
+				// The first plan is a draft: look up what it asks for, then
+				// plan again with the answers before anything runs.
+				if text := researchText(e.research(ctx, ledger, firstN(fixed.Research, maxResearchQueries), userGoal), 2400); text != "" {
+					tasks, more, _, err = e.planWith(ctx, ledger, fixed.Brief(active), limit, true, false, ev.Summary()+"\n"+text)
+				}
+			}
+		}
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -926,7 +978,15 @@ func (e *Engine) executeMicroTask(
 				return TaskResult{}, err
 			}
 
-			maxOut := e.clampCompletionTokens(promptTokens, maxWorkerOutputTokens)
+			outTokens := maxWorkerOutputTokens
+			for _, name := range bound {
+				if editTools[name] {
+					// The reply carries file content; a short limit cuts the
+					// tool call off in the middle.
+					outTokens = maxFileTokens
+				}
+			}
+			maxOut := e.clampCompletionTokens(promptTokens, outTokens)
 			if maxOut < 64 {
 				return TaskResult{}, fmt.Errorf("%w: prompt (%d tokens) leaves insufficient completion room",
 					budget.ErrTaskContextExceeded, promptTokens)
@@ -940,6 +1000,23 @@ func (e *Engine) executeMicroTask(
 				Temperature:    e.cfg.Temperature,
 				ResponseFormat: format,
 			})
+			if errors.Is(err, llm.ErrMalformedToolCall) {
+				// A broken reply fails this step, not the whole run.
+				if !nudged {
+					nudged = true
+					observation = "The previous tool call was not valid JSON, usually because it was too long."
+					nudge = "Call the tool again with complete, shorter arguments."
+					continue
+				}
+				return TaskResult{
+					Task:       task,
+					Status:     "failed",
+					Output:     taskOutput("failed", "the model's tool call was not valid JSON", ""),
+					TokensUsed: tb.TokensUsed(),
+					ToolCalls:  toolCallsCount,
+					ToolTrace:  trace,
+				}, nil
+			}
 			if err != nil {
 				return TaskResult{}, err
 			}

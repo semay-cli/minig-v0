@@ -118,7 +118,7 @@ func toolCategory(name string) string {
 		return "files"
 	case "git", "git_insights":
 		return "git"
-	case "postgres", "graphql", "sql_analyze":
+	case "postgres", "graphql", "db_graphql", "sql_analyze":
 		return "data"
 	case "think", "plan", "list_available_tools", "get_tool_schema", "session_scratchpad", "json_doc", "finish_task":
 		return "agent"
@@ -160,6 +160,7 @@ var toolExamples = map[string]string{
 	"web_search":           `{"query":"vite preview strictPort port already in use"}`,
 	"browser_check":        `{"url":"http://127.0.0.1:5173/","expect_text":["Sign in"]}`,
 	"graphql":              `{"endpoint":"http://localhost:8080/v1/graphql","action":"introspect"}`,
+	"db_graphql":           `{"action":"describe","schema":"public","table":"users"}`,
 	"log_analyze":          `{"path":"logs/app.log","mode":"summary","level":"warn"}`,
 	"git_insights":         `{"action":"largest","ext":"go","limit":10}`,
 	"sql_analyze":          `{"action":"issues"}`,

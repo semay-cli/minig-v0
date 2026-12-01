@@ -41,6 +41,10 @@ func writeThenJudge(verdict string, extra ...llm.ChatResponse) []llm.ChatRespons
 		{Content: `{"more":false,"tasks":[{"id":"t1","goal":"Write notes.txt","tools":["write_file"]}]}`},
 		{ToolCalls: []llm.ToolCall{{ID: "c1", Name: "write_file", Arguments: json.RawMessage(`{"path":"notes.txt","content":"hello\n"}`)}}},
 		{Content: `{"status":"ok","summary":"Wrote notes.txt.","artifact":"notes.txt"}`},
+		// The end-to-end step observes the file, and the completion check passes.
+		{ToolCalls: []llm.ToolCall{{ID: "v1", Name: "workspace_terminal", Arguments: json.RawMessage(`{"command":"cat notes.txt"}`)}}},
+		{Content: `{"status":"ok","summary":"met: notes.txt reads hello"}`},
+		{Content: `{"done":true,"missing":""}`},
 		{Content: verdict},
 	}
 	return append(out, extra...)
@@ -52,6 +56,7 @@ func TestVerifierConfirmsWritesAndCheckpoints(t *testing.T) {
 		`{"confirmed":true,"evidence":"line 1 reads hello"}`,
 		llm.ChatResponse{Content: "notes.txt now contains hello."},
 	)}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -60,23 +65,23 @@ func TestVerifierConfirmsWritesAndCheckpoints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mock.Requests[0].Messages[1].Content, "[RUNTIME: tasks_remaining=40/40 | tokens_remaining=262144/262144 | write=true]") {
+	if !strings.Contains(mock.Requests[0].Messages[1].Content, "[RUNTIME: tasks_remaining=40/40 | tokens_remaining=") || !strings.Contains(mock.Requests[0].Messages[1].Content, "/262144 | write=true]") {
 		t.Fatalf("planner header missing: %s", mock.Requests[0].Messages[1].Content)
 	}
 	if res.Verification == nil || !res.Verification.Confirmed || res.Verification.Tool != "read_range" {
 		t.Fatalf("verification = %+v", res.Verification)
 	}
-	if !strings.Contains(mock.Requests[3].Messages[0].Content, "You are the verifier") {
-		t.Fatalf("judge prompt = %s", mock.Requests[3].Messages[0].Content)
+	if !strings.Contains(mock.Requests[6].Messages[0].Content, "You are the verifier") {
+		t.Fatalf("judge prompt = %s", mock.Requests[6].Messages[0].Content)
 	}
 	if res.Status != "completed" {
 		t.Fatalf("status = %s", res.Status)
 	}
 	st := checkpoint.Load(cfg.WorkspaceRoot)
-	if len(st.Completed) != 1 || st.Completed[0].ID != "t1" || len(st.Pending) != 0 || st.Verification == nil || !st.Verification.Confirmed {
+	if len(st.Completed) != 2 || st.Completed[0].ID != "t1" || len(st.Pending) != 0 || st.Verification == nil || !st.Verification.Confirmed {
 		t.Fatalf("state = %+v", st)
 	}
-	if note := eng.resumeNote("create notes.txt containing hello"); !strings.Contains(note, "Done (1)") {
+	if note := eng.resumeNote("create notes.txt containing hello"); !strings.Contains(note, "Done (2)") {
 		t.Fatalf("resume note = %q", note)
 	}
 }
@@ -88,6 +93,7 @@ func TestVerifierRejectionMarksRunUnverified(t *testing.T) {
 		llm.ChatResponse{Content: `{"more":false,"tasks":[]}`},
 		llm.ChatResponse{Content: "notes.txt was written but not confirmed."},
 	)}
+	answerPlanning(mock)
 	eng, err := NewEngine(cfg, mock, reg, nil)
 	if err != nil {
 		t.Fatal(err)

@@ -230,8 +230,13 @@ func TestACPSessionPromptDelegatesFileRead(t *testing.T) {
 			promptMu.Lock()
 			prompts = append(prompts, string(body))
 			promptMu.Unlock()
-			n := chatCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(string(body), "You analyse a request") {
+				// ACP sessions may write, so the request is analysed first.
+				_, _ = w.Write(chatBody(`{"goal":"read hello.txt","type":"question","scope":"answer","done_when":"its content is stated"}`, "", ""))
+				return
+			}
+			n := chatCalls.Add(1)
 			switch n {
 			case 1:
 				_, _ = w.Write(chatBody("{\"tasks\":[{\"id\":\"t1\",\"goal\":\"Read hello.txt\",\"tools\":[\"read_range\"]}]}", "", ""))
