@@ -19,6 +19,7 @@ minig-v0/
 │   │   ├── session.go       # Stage 0: history.json, continue/related/new routing, /compact
 │   │   ├── agentmd.go       # /agentmd: repo facts → grounded AGENTS.md
 │   │   ├── dataquery.go     # Questions answered from the live database (with datarelate.go, datapresent.go)
+│   │   ├── investigate.go   # Login problems: account, logs, code (findings.go writes the report)
 │   │   ├── evidence.go      # Stage 1: EVIDENCE_SUMMARY before planning
 │   │   ├── deepplan.go      # Stage 2: analyse, research, ground, draft, review
 │   │   ├── blueprint.go     # the plan, its validation, order, and PLAN.md

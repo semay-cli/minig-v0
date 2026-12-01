@@ -111,6 +111,10 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_MCP_SERVERS` | `--mcp` | Extra external MCP servers, separated by `;` |
 | `MINIG_DB_GRAPHQL_URL` | | Database service for `db_graphql` (default `http://localhost:9500`; `off` disables it) |
 | `MINIG_DB_GRAPHQL_AUTH` | | The full `Authorization` value for that service. Until it is set, the literal `{PlaceHolder}` is sent |
+| `MINIG_GITLAB_URL` / `_TOKEN` / `_PROJECTS` | | GitLab for `gitlab`. The URL defaults to `https://gitlab.com`. The projects are full paths or ids, separated by commas. Add `_2` to `_9` to each name for more servers |
+| `MINIG_GRAFANA_URL` / `MINIG_GRAFANA_TOKEN` | | Grafana for `lgtm`, which reads Loki, Tempo, and Mimir through it |
+| `MINIG_GRAFANA_LOKI_UID` / `_TEMPO_UID` / `_MIMIR_UID` | | Which data source to use |
+| `MINIG_LOKI_URL` / `_AUTH` / `_TENANT` | | Loki without Grafana: address, full `Authorization` value, and `X-Scope-OrgID`. Tempo and Mimir have the same settings |
 | `MINIG_WEB_SEARCH` | | `off` disables `web_search` and the error lookup before planning |
 | `MINIG_SEARCH_URL` | | A SearXNG instance for `web_search` instead of DuckDuckGo |
 | `MINIG_DEBUG_PLAN` | | `1` prints raw plans and step-check verdicts on stderr |
@@ -138,6 +142,11 @@ Every goal, whether it comes from the terminal, an IDE, or HTTP, goes through fo
 - Every GraphQL request is generated from the service's own schema, and values are sent as variables.
 - Go joins the rows, writes the headings, and fills the result tables. The model writes only the short summary and chooses the columns. The answer ends with its source tables and the GraphQL requests.
 - Columns, tables, and JSON fields with names such as `password`, `token`, or `salt` are never shown to the model.
+
+**Login problems.** A report such as `clerk cannot log in since 11:00, they get a 401. Why?` is investigated in a fixed order: the account (GraphQL), then logs, traces, and metrics (LGTM), then the code and its recent changes (GitLab).
+- The model chooses each lookup, and Go runs it. Ids, paths, and commits must come from the report or from earlier results. Searches for the account's known identifiers or recognised personal data are not sent to GitLab.
+- Findings cite stored result lines such as `E2.1`, and Go prints those lines. A cause is marked confirmed only when a log, trace, or metric line is cited.
+- Every source is only read. Recognised secrets and personal data are masked. Sources that are missing or fail are listed under "Not checked".
 
 Any other request continues as before.
 
@@ -635,6 +644,8 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 | `sys_inspect` | always | `ports`, `port`, `processes`, `resources`, `docker`, `versions` |
 | `db_graphql` | always, except headless without a URL | Read the live database through its GraphQL service. Actions: `schemas`, `describe`, `rows` (at most 50), `introspect`, `call` (a query generated from the live schema), `query`. Never writes. Configured with `MINIG_DB_GRAPHQL_URL` (default `http://localhost:9500`; `/graphql` is tried when the root is not GraphQL; `off` disables it) and `MINIG_DB_GRAPHQL_AUTH` (the full `Authorization` value; the literal `{PlaceHolder}` is sent until it is set). The model cannot change either, and the value is redacted from output. `--serve` without a workspace has it only when the URL is set |
 | `graphql` | always | `introspect` (queries, mutations, types that map to tables) or `query`. Mutations need `allow_mutation` and writes |
+| `gitlab` | when configured | Read the listed GitLab projects. Actions: `search`, `file`, `tree`, `commits`, `commit`, `merge_requests`, `merge_request`. It sends only `GET` requests. [Setup](#gitlab-gitlab-and-lgtm-lgtm) |
+| `lgtm` | when configured | Read logs, traces, and metrics. Actions: `labels`, `values`, `logs`, `traces`, `trace`, `metrics`. It sends only `GET` requests. [Setup](#gitlab-gitlab-and-lgtm-lgtm) |
 | `create_file`, `mkdir` | `--write`, or `acp` / `mcp` | Create a file that must not already exist, or create a directory |
 | `write_file`, `edit_file`, `append_file`, `delete_file` | `--write`, or `acp` / `mcp` | Overwrite, patch, append, or remove a file inside the workspace |
 | `workspace_terminal` | same as writes | Run a shell command with the workspace as cwd. Commands such as `rm -rf /` are refused |
@@ -685,6 +696,83 @@ A question of up to 800 characters about stored data is answered from the databa
 - **What is stored.** Rows go to the model. They stay out of the step records, but the first 800 characters of the answer and the search words are saved in `.minig/history.json` when writes are on. The GraphQL requests in the answer contain the values used in filters, such as ids.
 - **Other sources.** The database step is skipped when the request names another tool (such as `read_range`) or a URL on another host or port, or asks for a change. To turn it off, set `MINIG_DB_GRAPHQL_URL=off`. When the service cannot be reached, the request continues without it.
 
+### GitLab (`gitlab`) and LGTM (`lgtm`)
+
+Each tool appears only when one of its settings is present. Put the settings where minig starts: the `env` block of your editor, your shell, or the service's environment. Restart minig after a change.
+
+**GitLab**
+
+```bash
+export MINIG_GITLAB_URL="https://gitlab.example.com"
+export MINIG_GITLAB_TOKEN="<token>"
+export MINIG_GITLAB_PROJECTS="platform/auth-service,platform/gateway"
+
+# A second server:
+export MINIG_GITLAB_URL_2="https://gitlab.other.example"
+export MINIG_GITLAB_TOKEN_2="<token>"
+export MINIG_GITLAB_PROJECTS_2="team/portal"
+```
+
+- **Token:** use one with only the `read_api` scope, from a user or project whose role can read the code. `read_repository` alone does not cover code search and merge requests. Give it an end date.
+- **Projects:** use the full path (`group/project`) or the numeric id, not only the project's name. Nothing else is read, even when the token could read more. A name may appear only once across all servers.
+- Code search uses the default branch unless `ref` is given. What it finds depends on your GitLab version, plan, and search settings.
+
+**LGTM through Grafana** (the simplest way)
+
+```bash
+export MINIG_GRAFANA_URL="https://grafana.example.com"
+export MINIG_GRAFANA_TOKEN="<service account token>"
+```
+
+- **Token:** the service account needs `datasources:query` for the Loki, Tempo, and Mimir data sources. It also needs `datasources:read` to find them, unless you set their uids. Give it nothing else. Which roles include these permissions depends on your Grafana edition.
+- When there are several data sources of one type, the one marked as default is used. Otherwise, set `MINIG_GRAFANA_LOKI_UID`, `MINIG_GRAFANA_TEMPO_UID`, or `MINIG_GRAFANA_MIMIR_UID`. The error message lists the choices. Mimir is a data source of the type Prometheus in Grafana.
+- The proxy works with data sources that Grafana's server reaches. Recent Grafana documentation marks its older HTTP APIs as deprecated, so check the proxy again after a Grafana upgrade, or connect directly.
+
+**LGTM without Grafana**
+
+```bash
+export MINIG_LOKI_URL="http://loki.internal:3100"
+export MINIG_LOKI_AUTH="Bearer <token>"      # the full header value, if it needs one
+export MINIG_LOKI_TENANT="team-a"            # only with several tenants
+export MINIG_TEMPO_URL="http://tempo.internal:3200"
+export MINIG_MIMIR_URL="http://mimir.internal:8080/prometheus"   # with its prefix
+```
+
+A direct address is used instead of Grafana for that service. A token is sent only to the address it was set for.
+
+**Protection.** Both tools send only `GET` requests, do not follow redirects, and remove their own tokens from results. Recognised secrets are masked. `lgtm` also masks recognised personal data, and `gitlab` masks email addresses. Files that hold secrets, such as `.env` and `*.pem`, are not read. Masking uses patterns and names, so it can miss a secret. Use `https://` for every server that is not on a trusted network, because `http://` sends the token unprotected.
+
+**Limits**
+
+| What | Limit |
+|---|---|
+| Time window | One hour by default, seven days at most |
+| Log lines | The newest 60 by default, at most 200 |
+| Traces and spans | 20 traces in a search; 60 spans of one trace, failed ones first |
+| Metrics | 20 series, each as first, lowest, highest, and last value |
+| GitLab lists | The first page: 20 search results, commits, or merge requests |
+| File and changes | 120 lines of a file; 160 changed lines in up to 50 files |
+
+A result that is cut says so.
+
+#### Why can someone not log in?
+
+```text
+clerk cannot log in since 2026-01-31 11:05 +03:00. They see "401 invalid issuer". Find out why.
+```
+
+minig works with the sources it has. The database alone is enough to start, and the answer names everything that was not checked. A report that is longer than 800 characters (up to 4,000) or that contains a URL needs `gitlab` or `lgtm`.
+
+1. **Identify.** The account, time, error, and ids are taken from the report. A value that the report does not contain is dropped. minig searches 15 minutes before and after the stated time, or the last 24 hours when there is no usable time.
+2. **Account (GraphQL).** Whether the account exists, its state, and its roles, groups, and scopes. If several accounts match, the answer says so.
+3. **Logs, traces, and metrics (LGTM).** The model chooses from the real log labels and values. A trace is opened only when its id is in the report or in an earlier result. If the first log search finds nothing, the model is told to try another one.
+4. **Code and changes (GitLab).** Code search, files, and the commits and merge requests of the 14 days before the failure. Files, commits, and merge requests are opened only after a result shows them. Searches for the account's known identifiers or recognised personal data are refused. Commits after the searched window are left out. A merge request can be newer, so compare its merge time with the failure.
+5. **Findings.** What is happening, the evidence, the most likely causes, what is not confirmed, and what to check next.
+
+The model chooses the lookups and writes the conclusions, so **read the cited lines before you act**. A cited log line shows that something happened, but minig cannot check that it proves the cause. A value such as `disabled` is stored state, and only the code decides whether it blocks a login. A change just before a failure can be a coincidence. If a step could not be completed, the run is `incomplete`.
+
+Progress, findings, and saved steps are masked. With writes on, `.minig/history.json` also keeps **your own report, as you wrote it**.
+
 ## 9. Limits and safety
 
 Defaults are aimed at a 7B model on a 16K context:
@@ -734,6 +822,7 @@ File tools resolve every path under the workspace root and reject symlink escape
 - [`technical.md`](./technical.md) — package map, run loop, and how to change the code
 - [`inside-the-hood.md`](./inside-the-hood.md) — one prompt traced through the code, stage by stage
 - [`../summary.md`](../summary.md) — the one-page specification
+- [`client-integration.md`](./client-integration.md) — build a browser UI for minig
 - [`ide-setup.md`](./ide-setup.md) — the IDE and `curl` snippets alone
 - [`../examples/python_sre_client.py`](../examples/python_sre_client.py) — a runnable Python caller
 - [`../README.md`](../README.md) — build, flags, and the HTTP examples

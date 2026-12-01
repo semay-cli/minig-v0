@@ -50,7 +50,8 @@ const (
 	maxDataStepTokens = 1024
 )
 
-const dataRouteSystemPrompt = `You decide where the answer to a request is. You do not answer it. Return JSON only: {"source":"records|overview|structure|other","tables":["schema.table"]}
+const dataRouteSystemPrompt = `You decide where the answer to a request is. You do not answer it. Return JSON only: {"source":"signin|records|overview|structure|other","tables":["schema.table"]}
+- signin: ` + signInMeaning + `. For tables, pick the accounts table first, then the roles, groups, and scopes tables.
 - records: the answer is data stored in this database: who or what exists, the details of a person, account, order, or any other item, what belongs to or is allowed for something, a status, a date, an amount, a count, a total, a comparison. The request need not mention a database. Words such as "superuser", "customer", or a name usually mean a stored record, not a feature of the database server. A request for the details of something given only by a name, word, number, or code is records, unless it is a file in the user's folder; pick the tables most likely to hold it, such as users.
 - overview: the request asks which schemas or tables exist, in the whole database or in one schema. Use [] for tables.
 - structure: the request asks how particular tables are built: their columns, types, or keys. Name those tables.
@@ -163,39 +164,48 @@ var (
 // answerFromDatabase answers a question from the live database. handled is
 // false when the request is not such a question, or there is no database.
 func (e *Engine) answerFromDatabase(ctx context.Context, ledger *budget.Ledger, request, prior string) (RunResult, bool, error) {
-	tool, ok := e.tools.Lookup("db_graphql")
-	if !ok || len(request) > maxDataRequest || imperativeChange.MatchString(request) || e.namesOtherSource(request) {
+	if imperativeChange.MatchString(request) {
 		return RunResult{}, false, nil
 	}
-	db, ok := tool.(builtin.DatabaseReader)
-	if !ok {
-		return RunResult{}, false, nil
-	}
-	catalog, err := db.Catalog(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
+	// The database can be unavailable, and the request can be long or hold a
+	// URL. It can still report a login problem.
+	if len(request) > maxDataRequest || e.namesOtherSource(request) {
+		if !e.reportsSignInProblem(ctx, ledger, request, prior) {
 			return RunResult{}, false, ctx.Err()
 		}
-		if os.Getenv("MINIG_DB_GRAPHQL_URL") != "" || !strings.Contains(err.Error(), "not reachable") {
-			e.emit(Event{Kind: EventPlanReady, Message: "database: not available (" + clip(err.Error(), 160) + ")", Stats: ledger.Stats()})
+		s, err := e.newDataSession(ctx, ledger, request, prior)
+		if err != nil {
+			return RunResult{}, false, err
 		}
-		return RunResult{}, false, nil
+		res, err := e.investigateSignIn(ctx, ledger, request, prior, s, nil)
+		return res, true, err
 	}
-	if len(catalog.Tables) == 0 {
-		return RunResult{}, false, nil
+	s, err := e.newDataSession(ctx, ledger, request, prior)
+	if err != nil {
+		return RunResult{}, false, err
 	}
-	s := &dataSession{e: e, db: db, ledger: ledger, catalog: catalog, request: request, prior: prior, seen: map[string]bool{}, hops: map[string]*lookup{}}
+	if s == nil {
+		if !e.reportsSignInProblem(ctx, ledger, request, prior) {
+			return RunResult{}, false, ctx.Err()
+		}
+		res, err := e.investigateSignIn(ctx, ledger, request, prior, nil, nil)
+		return res, true, err
+	}
 	source, picked := s.route(ctx)
 	if ctx.Err() != nil {
 		return RunResult{}, false, ctx.Err()
 	}
 	switch source {
+	case "signin":
+		res, err := e.investigateSignIn(ctx, ledger, request, prior, s, picked)
+		return res, true, err
 	case "records", "structure":
 	case "overview":
 		picked = nil
 	default:
 		return RunResult{}, false, nil
 	}
+	catalog := s.catalog
 	e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("the answer is in the live database: read the structure of %d table(s), starting with %s", len(catalog.Tables), firstNonEmpty(strings.Join(picked, ", "), "all schemas")), Stats: ledger.Stats()})
 	if source != "records" {
 		res, err := s.answerStructure(ctx, picked)
@@ -211,6 +221,33 @@ func (e *Engine) answerFromDatabase(ctx context.Context, ledger *budget.Ledger, 
 	}
 	res, err := s.present(ctx, stopped)
 	return res, true, err
+}
+
+// newDataSession reads the database structure. It returns nil when there is
+// no database to read.
+func (e *Engine) newDataSession(ctx context.Context, ledger *budget.Ledger, request, prior string) (*dataSession, error) {
+	tool, ok := e.tools.Lookup("db_graphql")
+	if !ok {
+		return nil, nil
+	}
+	db, ok := tool.(builtin.DatabaseReader)
+	if !ok {
+		return nil, nil
+	}
+	catalog, err := db.Catalog(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if os.Getenv("MINIG_DB_GRAPHQL_URL") != "" || !strings.Contains(err.Error(), "not reachable") {
+			e.emit(Event{Kind: EventPlanReady, Message: "database: not available (" + clip(err.Error(), 160) + ")", Stats: ledger.Stats()})
+		}
+		return nil, nil
+	}
+	if len(catalog.Tables) == 0 {
+		return nil, nil
+	}
+	return &dataSession{e: e, db: db, ledger: ledger, catalog: catalog, request: request, prior: prior, seen: map[string]bool{}, hops: map[string]*lookup{}}, nil
 }
 
 // namesOtherSource is true when the request itself says where to look.
@@ -250,7 +287,7 @@ func (s *dataSession) route(ctx context.Context) (string, []string) {
 	}
 	user += "\nRequest: " + s.request
 	format := schemaFormat("route", orderedObject([]string{"source", "tables"}, schemaMap{
-		"source": schemaEnum("records", "overview", "structure", "other"),
+		"source": schemaEnum("signin", "records", "overview", "structure", "other"),
 		"tables": schemaList(schemaEnum(names...), 0, maxPlannedTables),
 	}))
 	raw, err := s.e.planCall(ctx, s.ledger, dataRouteSystemPrompt, user, format, 0, 512)

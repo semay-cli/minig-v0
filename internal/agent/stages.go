@@ -436,7 +436,7 @@ func (f *FixedPrompt) Actionable() bool {
 	return false
 }
 
-var verifyToolNames = []string{"workspace_terminal", "browser_check", "observability_http", "graphql", "db_graphql", "postgres", "log_analyze", "sys_inspect", "read_range", "list_dir", "search_text", "glob_files", "file_info"}
+var verifyToolNames = []string{"workspace_terminal", "browser_check", "observability_http", "graphql", "db_graphql", "gitlab", "lgtm", "postgres", "log_analyze", "sys_inspect", "read_range", "list_dir", "search_text", "glob_files", "file_info"}
 
 // verifyTask is the last step of every plan for an actionable request: it
 // observes the success criteria (runs the program, requests the endpoint,

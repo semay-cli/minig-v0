@@ -72,7 +72,7 @@ The goal is not `/agentmd` or `/compact`. `e.history()` returns nil because writ
 
 ### Questions about stored data (`internal/agent/dataquery.go`)
 
-Before evidence and planning, `answerFromDatabase` reads the live database structure and asks the model whether the answer is in it. If so, the model chooses the lookups. Go generates and runs the GraphQL requests, joins the rows, and fills the result tables. Details are in [`technical.md`](./technical.md), section 5.1.5.
+Before evidence and planning, `answerFromDatabase` reads the live database structure and asks the model whether the answer is in it. If so, the model chooses the lookups. Go generates and runs the GraphQL requests, joins the rows, and fills the result tables. Details are in [`technical.md`](./technical.md), section 5.1.5. A login problem goes to `investigateSignIn` instead (section 5.1.6).
 
 ### Stage 1 — Evidence (`internal/agent/evidence.go`)
 

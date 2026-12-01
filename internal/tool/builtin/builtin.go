@@ -67,6 +67,13 @@ func registerShared(reg *tool.Registry) error {
 		&listToolsTool{reg: reg},
 		&schemaTool{reg: reg},
 	}
+	// These exist only when their addresses are configured.
+	if gitlab := newGitLabTool(); gitlab != nil {
+		tools = append(tools, gitlab)
+	}
+	if lgtm := newLGTMTool(); lgtm != nil {
+		tools = append(tools, lgtm)
+	}
 	for _, t := range tools {
 		if err := reg.Register(t); err != nil {
 			return err

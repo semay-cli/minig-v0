@@ -343,6 +343,25 @@ In tests, `MockProvider.Answer` replies to planning calls without using the resp
 - **`IN` filters.** The service takes one comma-separated string, so a value that contains a comma is refused.
 - **Tests.** `TestMain` sets `MINIG_DB_GRAPHQL_URL=off` in `agent`, `server`, and `cmd/minig`, so their tests do not use the default database. Two checks of a real service are off by default: `MINIG_LIVE_DB=1 go test ./internal/tool/builtin -run TestLiveCatalog -v` reads primary keys without printing them, and `MINIG_TEST_LIVE_DB=1 MINIG_LIVE_ROUTES="schema.a schema.b" go test ./internal/agent -run TestLiveRoutes -v` reads only structure.
 
+### 5.1.6 Login problems (`investigate.go`, `findings.go`, `builtin/gitlab.go`, `builtin/lgtm.go`, `builtin/source.go`, `builtin/mask.go`)
+
+`answerFromDatabase` is called before a long request is split. It sends login problems to `investigateSignIn`. Normally the database route decides (`signin`). `reportsSignInProblem` makes a separate model call when there is no database, the request is longer than 800 bytes (up to 4,000), or it names another source. It is used only when `gitlab` or `lgtm` is registered. Requests for a change are left out.
+
+| Step | Function | Notes |
+|---|---|---|
+| Identify | `identify`, `window` | Values that are not in the report or the earlier task are dropped. Times need a zone. The window gets 15 minutes on each side. Without a usable time, it is the last 24 hours, and the answer says so. |
+| Account | `account`, `keepLookups` | Uses `dataSession` (5.1.5) with a question about the account's state. Identifiers from the main table go to `people`. |
+| Logs | `readLogs`, `logStep` | `Available` says which services can be read. Real labels and values limit the choices. At least one log lookup is asked for, and a second one when the first finds nothing. |
+| Code | `readCode`, `codeStep` | Needs a search, and commits or merge requests. `impersonal` refuses a search with a known identifier (3 characters or more) or recognised personal data. |
+| Findings | `report`, `findings`, `valid` | Ids that do not exist are removed. A finding without evidence moves to "Not confirmed". `confirmed` without a runtime result line becomes `likely`. `writeAdvice` removes recognised suggestions to write. |
+
+- **`phase`** runs the log and code steps: at most 10 model calls each, and 3 failures in a row end a step. What is missing is asked for once and then named in `gaps`. A gap makes the run `incomplete`. A repeated lookup counts as done.
+- **Evidence.** The first line of a tool's output is the heading, and each line after it is one record (`E2.1`). Go prints the cited lines from this store. `appears` requires ids and paths from earlier results. Only headings and line counts go into the steps.
+- **`source`** is shared by both tools: `GET` only, no redirects, at most 4 MB, and no address or token from the model. Errors leave out the URL, because it can contain what was searched for.
+- **`logQL`** quotes every value and escapes every text. `traces` and `metrics` take a query written by the model, and those APIs only read.
+- **Masking.** `MaskSecrets` is for logs and settings files. `MaskCodeSecrets` hides only literals, so that code which handles tokens stays readable. Secrets are masked before text is cut, because half a token no longer looks like one. `MaskPII` also finds an email address whose dots LogQL has escaped. File reads keep their line numbers.
+- **Tests.** They use local test servers and in-memory sources. They include refused projects, paths, and redirects, invented ids, personal data in searches, planted secrets, and claims without evidence. A real GitLab, Grafana, Loki, Tempo, or Mimir has not been tested.
+
 ### 5.2 Planning (`planner.go`)
 
 Every planner call goes through `planWith`. It sends tool names and a one-line description, not JSON schemas, plus the live budget header (`[RUNTIME: tasks_remaining=X/40 | tokens_remaining=…]`) and the working directory. The opening call of a run is `planFirst`: the same call also returns the fixed prompt (`stage1`), gets a project snapshot, and gets `EVIDENCE_SUMMARY`. The model must return one tool per task:

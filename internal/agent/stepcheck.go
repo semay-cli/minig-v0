@@ -37,7 +37,7 @@ var runtimeClaim = regexp.MustCompile(`(?i)\b(render(?:s|ed)?|responds?|returns?
 
 // observingTools produce output a judge must read; reads and writes are
 // checked by their own success and by the verifier.
-var observingTools = map[string]bool{"workspace_terminal": true, "observability_http": true, "browser_check": true, "graphql": true, "db_graphql": true, "postgres": true, "sql_analyze": true, "log_analyze": true, "sys_inspect": true, "web_fetch": true, "sandbox_python": true, "workspace_code": true, "git": true}
+var observingTools = map[string]bool{"gitlab": true, "lgtm": true, "workspace_terminal": true, "observability_http": true, "browser_check": true, "graphql": true, "db_graphql": true, "postgres": true, "sql_analyze": true, "log_analyze": true, "sys_inspect": true, "web_fetch": true, "sandbox_python": true, "workspace_code": true, "git": true}
 
 // runtimeTools observe a running program.
 var runtimeTools = map[string]bool{"observability_http": true, "browser_check": true, "graphql": true, "db_graphql": true, "postgres": true, "web_fetch": true, "sys_inspect": true}

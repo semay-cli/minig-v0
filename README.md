@@ -311,6 +311,11 @@ Every run goes through four stages. Go collects facts, runs commands, and enforc
 - Go joins the rows, writes the headings, and fills the result tables. The model writes only the short summary and chooses the columns. The answer ends with its source tables and the GraphQL requests.
 - Columns, tables, and JSON fields with names such as `password`, `token`, or `salt` are never shown to the model.
 
+**Login problems.** A report such as `clerk cannot log in since 11:00, they get a 401. Why?` is investigated in a fixed order: the account (GraphQL), then logs, traces, and metrics (LGTM), then the code and its recent changes (GitLab).
+- The model chooses each lookup, and Go runs it. Ids, paths, and commits must come from the report or from earlier results. Searches for the account's known identifiers or recognised personal data are not sent to GitLab.
+- Findings cite stored result lines such as `E2.1`, and Go prints those lines. A cause is marked confirmed only when a log, trace, or metric line is cited.
+- Every source is only read. Recognised secrets and personal data are masked. Sources that are missing or fail are listed under "Not checked".
+
 Any other request continues as before.
 
 **Stage 1: evidence before planning.** The planner gets an `EVIDENCE_SUMMARY`:
@@ -391,6 +396,8 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 | `browser_check` | Headless | Render a URL in headless Chrome (`MINIG_CHROME` overrides the binary). First line `RESULT: PASS` or `RESULT: FAIL` with blank page, uncaught exceptions, failed resources, or missing `expect_text` |
 | `graphql` | Read-only until writes are enabled | `introspect` summarises queries, mutations, entity types, relations, and types that map to database tables (Hasura, PostGraphile, generic); `query` runs a document. Mutations need `allow_mutation` |
 | `db_graphql` | Read-only | Read the live database through its GraphQL service. Actions: `schemas`, `describe`, `rows` (at most 50), `introspect`, `call` (a query generated from the live schema), `query`. Never writes. Configured with `MINIG_DB_GRAPHQL_URL` (default `http://localhost:9500`; `/graphql` is tried when the root is not GraphQL; `off` disables it) and `MINIG_DB_GRAPHQL_AUTH` (the full `Authorization` value; the literal `{PlaceHolder}` is sent until it is set). The model cannot change either, and the value is redacted from output. `--serve` without a workspace has it only when the URL is set |
+| `gitlab` | Read-only, when configured | Code, files, commits, and merge requests of the listed GitLab projects. See the [agent guide](./docs/agent-guide.md#gitlab-gitlab-and-lgtm-lgtm) |
+| `lgtm` | Read-only, when configured | Logs (Loki), traces (Tempo), and metrics (Mimir), directly or through Grafana. See the [agent guide](./docs/agent-guide.md#gitlab-gitlab-and-lgtm-lgtm) |
 | `log_analyze` | Read-only | Workspace logs, `/var/log`, `MINIG_LOG_DIRS`, `docker:<container>`, or `journal:<unit>`: level counts, top error patterns, stack traces, HTTP status classes, time range; `mode=filter` by level, regex, and time |
 | `git_insights` | Read-only | `overview`, `hotspots`, `churn`, `history`, `coupling`, `largest`, `languages`, `compare`, `pickaxe` |
 | `sql_analyze` | Read-only | Schema from migrations, `.sql`, and `schema.prisma`; SQL embedded in code; issues: string-built SQL, `UPDATE`/`DELETE` without `WHERE`, `SELECT *`, missing primary keys, unindexed foreign keys, undefined or unused tables |
@@ -430,6 +437,8 @@ Debugging: `MINIG_DEBUG_PLAN=1` prints plans and judge verdicts. `MINIG_DEBUG_WO
 All settings can be specified via environment variables:
 `LLAMA_CPP_URL`, `LLAMA_CPP_API_KEY`, `LLAMA_CPP_MODEL`, `MINIG_LLAMA_URL`, `MINIG_MODEL`, `MINIG_WORKSPACE`, `MINIG_WORKSPACE_MODE`, `MINIG_API_KEY`, `MINIG_MCP_SERVERS`, `MINIG_DB_GRAPHQL_URL`, `MINIG_DB_GRAPHQL_AUTH`, `MINIG_ALLOW_WRITE`, `MINIG_MAX_MICRO_TASKS`, `MINIG_MAX_STEPS_PER_TASK`, `MINIG_TASK_CONTEXT_TOKENS`, `MINIG_TOTAL_RUN_TOKENS`, `MINIG_MAX_RETRIES`, `MINIG_MAX_TOOL_OUTPUT_BYTES`, `MINIG_LLM_TIMEOUT`, `MINIG_TOOL_TIMEOUT`, `MINIG_ALLOW_REMOTE_LLM`, `MINIG_MAX_AUTHOR_PASSES`, `MINIG_WEB_SEARCH`, `MINIG_SEARCH_URL`, `MINIG_CHROME`, `MINIG_LOG_DIRS`, `MINIG_DEBUG_PLAN`, `MINIG_DEBUG_WORKER`, `MINIG_PG_DSN`, `MINIG_PG_ALLOW_WRITE`, `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGSSLMODE`.
 
+The settings for GitLab and LGTM are in the [agent guide](./docs/agent-guide.md#gitlab-gitlab-and-lgtm-lgtm).
+
 ---
 
 ## Hardware Benchmarks on 8 GB VRAM
@@ -450,6 +459,7 @@ Evaluated on an **NVIDIA RTX 4060 (8 GB VRAM)** with `Qwen2.5-Coder-7B-Instruct-
 
 - [`docs/agent-guide.md`](./docs/agent-guide.md): How to run minig as an agent — terminal, IDE, headless HTTP, triage, and MCP.
 - [`docs/technical.md`](./docs/technical.md): Code structure, run loop, and how to read, change, and maintain the repository.
+- [`docs/client-integration.md`](./docs/client-integration.md): Build a browser UI: architecture, API, streaming, security, and a working example.
 - [`docs/ide-setup.md`](./docs/ide-setup.md): Zed, IntelliJ IDEA, VS Code, and Python service setup.
 - [`docs/inside-the-hood.md`](./docs/inside-the-hood.md): One prompt traced through the code, from routing to the verified answer.
 - [`summary.md`](./summary.md): The one-page technical specification.
