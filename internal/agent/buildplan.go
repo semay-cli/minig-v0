@@ -1066,7 +1066,13 @@ func (b *planBuild) applyRepair(ctx context.Context, fix planRepair) error {
 			problem = change.Instruction + "\nThe last attempt failed: " + res.Output
 		}
 	}
-	for _, cmd := range fix.Commands {
+	var changed []string
+	for _, change := range fix.Files {
+		if isManifest(change.Path) {
+			changed = append(changed, change.Path)
+		}
+	}
+	for _, cmd := range append(append(textList{}, fix.Commands...), b.bp.reinstalls(changed, fix.Commands)...) {
 		if !b.budgetLeft(1) {
 			return nil
 		}

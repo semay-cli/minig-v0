@@ -139,9 +139,14 @@ func parseChecks(raw string, reqs []requirement) []planCheck {
 		c.Type, c.Target = strings.ToLower(strings.TrimSpace(c.Type)), strings.TrimSpace(c.Target)
 		c.Expect = compactList(c.Expect)
 		c.Status, c.Evidence = "", ""
+		// Checks of one target are joined, unless they look for different
+		// text: running a program once per expectation keeps each
+		// requirement's proof its own.
 		key := c.Type + " " + c.Target
 		if c.Type != "command" {
 			key = c.Type + " " + normalizeURL(c.Target)
+		} else if len(c.Expect) > 0 {
+			key += "\x00" + strings.Join(c.Expect, "\x00")
 		}
 		if i, same := at[key]; same {
 			out[i].Requirements = append(out[i].Requirements, r.ID)

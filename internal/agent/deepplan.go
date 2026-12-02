@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -697,7 +698,11 @@ func (e *Engine) draftBlueprint(ctx context.Context, ledger *budget.Ledger, bp *
 		next.Requirements, next.Research, next.Facts, next.Database = bp.Requirements, bp.Research, bp.Facts, bp.Database
 		next.Rounds = round
 		current = next
+		if added := current.pythonEnv(e.cfg.WorkspaceRoot); len(added) > 0 {
+			e.emit(Event{Kind: EventPlanReady, Message: "Python environment: added " + strings.Join(added, "; "), Stats: ledger.Stats()})
+		}
 
+		current.outputChecks(current.Checks)
 		if current.cycle() != "" {
 			e.orderPlan(ctx, ledger, current)
 		}
@@ -757,6 +762,29 @@ func (e *Engine) orderPlan(ctx context.Context, ledger *budget.Ledger, bp *bluep
 	}
 }
 
+// outputNames are what a model writes as a command check's target when it
+// means the program's output.
+var outputNames = regexp.MustCompile(`(?i)^(?:std_?out|output|terminal|console|the output|program output|stdout of [\w .-]+)$`)
+
+// outputChecks turns a command check whose target names the output, or only
+// the script that run.command starts, into a run of the program, for a program that is not a server. Its expected text
+// is then looked for in what the program prints.
+func (bp *blueprint) outputChecks(checks []planCheck) {
+	if bp.Run.Command == "" || bp.Run.URL != "" {
+		return
+	}
+	for i := range checks {
+		target := strings.TrimPrefix(checks[i].Target, "./")
+		if checks[i].Type != "command" {
+			continue
+		}
+		// A planned script named alone is that program run, too.
+		if outputNames.MatchString(target) || slices.ContainsFunc(bp.Files, func(f planFile) bool { return f.Path == target }) && strings.Contains(bp.Run.Command, target) {
+			checks[i].Target = bp.Run.Command
+		}
+	}
+}
+
 // planChecks corrects only the checks of a sound design. It returns the
 // problems that are left; the plan keeps the best checks found.
 func (e *Engine) planChecks(ctx context.Context, ledger *budget.Ledger, brief string, bp *blueprint, problems []string) []string {
@@ -771,6 +799,8 @@ func (e *Engine) planChecks(ctx context.Context, ledger *budget.Ledger, brief st
 		if len(found) == 0 {
 			continue
 		}
+		bp.outputChecks(found)
+		bp.checksInEnv(e.cfg.WorkspaceRoot, found)
 		trial := *bp
 		trial.Checks = found
 		if _, left := trial.findProblems(e.cfg.WorkspaceRoot); len(left) < len(problems) {
