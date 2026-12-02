@@ -233,8 +233,9 @@ goal
 | Route | When | What happens |
 |---|---|---|
 | `continue` | `continuePrompt` matches (`continue`, `keep going`, `next`, `resume`…) and an unfinished task exists | The task is reactivated. `resumeTasks` returns its pending steps; finished steps become prior results marked `met (earlier run)`. With no pending steps the planner is asked to finish the task's open issues. |
-| `related` | The prompt names a file an earlier task changed (`fileOverlap`), or back-referencing wording (`refersBack`) or shared keywords (`wordOverlap`) that the model confirms (`relateSystemPrompt`) | A new task record, with `COMPACT_CONTEXT` of up to three related tasks passed to evidence gathering. |
-| `new` | Anything else | A fresh task. No model call. |
+| `related` | The prompt names a file an earlier task changed (`fileOverlap`), or back-referencing wording (`refersBack`), shared keywords (`wordOverlap`), or an unfinished last task, that the model confirms (`relateSystemPrompt`) | A new task record, with `COMPACT_CONTEXT` of up to three related tasks passed to evidence gathering. |
+| `related` (correction) | The last unfinished task never ran a step or changed a file, and `addsTo` (`addsToSystemPrompt`, with the whole earlier request) says `adds_to_it` | `route.clarified` makes the goal the earlier request plus "Added by the user afterwards: …". A live session planned a correction alone and got a made-up "Hello, World!" goal; the general relation question called it unrelated in every replay, and this one called it a correction in every replay. |
+| `new` | Anything else | A fresh task. No model call, unless the last task is unfinished. |
 
 History is one file per project. ACP passes its session id: `continue` prefers that chat's unfinished task and falls back to the latest unfinished task among the last six, and `/compact` summarizes that chat's tasks (or the last eight when it has none). A CLI run has no session id, so it sees the whole project history.
 

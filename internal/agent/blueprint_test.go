@@ -100,7 +100,15 @@ func TestPlanValidationFindsWhatCannotWork(t *testing.T) {
 			b.Files = append(b.Files, planFile{Path: "app/__init__.py"}, planFile{Path: "app.py", Purpose: "the entry point of the service", Deps: textList{"app/main.py"}})
 		}, "same import name"},
 		"install before venv": {func(b *blueprint) { b.Setup[0], b.Setup[1] = b.Setup[1], b.Setup[0] }, "create the environment first"},
-		"no web server":       {func(b *blueprint) { b.Dependencies = textList{"fastapi"} }, "no server to run it"},
+		"no web server":       {func(b *blueprint) { b.Dependencies = textList{"fastapi"} }, "no entry in dependencies installs"},
+		"no server named": {func(b *blueprint) {
+			b.Dependencies = textList{"fastapi"}
+			b.Run.Command = ".venv/bin/python -m app.main"
+		}, "no server to run it; add \"uvicorn"},
+		"fastapi command": {func(b *blueprint) {
+			b.Dependencies = textList{"fastapi"}
+			b.Run.Command = ".venv/bin/fastapi run app/main.py --port 7500"
+		}, "needs \"fastapi[standard]\""},
 		"package as script": {func(b *blueprint) {
 			b.Files = append(b.Files, planFile{Path: "app/__init__.py"})
 			b.Run.Command = ".venv/bin/python app/main.py"

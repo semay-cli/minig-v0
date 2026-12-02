@@ -296,7 +296,7 @@ var continuePrompt = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:continue|keep 
 var refersBack = regexp.MustCompile(`(?i)\b(it|that|this|those|these|same|again|also|too|previous(?:ly)?|earlier|last|above|before|instead|now|then|the fix|the change|you (?:just|did|made|changed|wrote|added|fixed|created))\b`)
 
 const relateSystemPrompt = `You decide whether a new request builds on earlier tasks in the same project session.
-Related means the new request continues, changes, fixes, tests, explains, or extends the result of an earlier task. Sharing a topic word is not enough. A different job in the same project is unrelated.
+Related means the new request continues, changes, fixes, tests, explains, or extends the result of an earlier task. A correction, an answer to a question, or an extra detail about an unfinished task also continues it, even without repeating its words: "there is no git here", "start from scratch", or "use port 8000". When the newest task is unfinished and the new request does not ask for a different job, it continues that task. Sharing a topic word is not enough. A different job in the same project is unrelated.
 Return JSON only: {"related":["task ids it builds on"]}, or {"related":[]} when it is a new, unrelated task.`
 
 // routeSession classifies a prompt against the history (stage 0).
@@ -317,14 +317,55 @@ func (e *Engine) routeSession(ctx context.Context, ledger *budget.Ledger, h *tas
 	if rel := fileOverlap(prompt, recent); len(rel) > 0 {
 		return sessionRoute{kind: "related", related: rel, compact: e.relatedCompact(h, rel)}
 	}
-	if !refersBack.MatchString(prompt) && !wordOverlap(prompt, recent) {
+	// A message after an unfinished task is often a correction of it that
+	// shares no words with it, so the model is asked then too.
+	if !refersBack.MatchString(prompt) && !wordOverlap(prompt, recent) && lastUnfinished(h, session) == nil {
 		return sessionRoute{kind: "new"}
+	}
+	if rec := lastUnfinished(h, session); rec != nil && len(rec.Steps) == 0 && len(rec.Files) == 0 && e.addsTo(ctx, ledger, rec, prompt) {
+		return sessionRoute{kind: "related", related: []*TaskRecord{rec}, compact: e.relatedCompact(h, []*TaskRecord{rec})}
 	}
 	rel := e.relatedTasks(ctx, ledger, prompt, recent)
 	if len(rel) == 0 {
 		return sessionRoute{kind: "new"}
 	}
 	return sessionRoute{kind: "related", related: rel, compact: e.relatedCompact(h, rel)}
+}
+
+const addsToSystemPrompt = `A request was not carried out yet: nothing was built or changed. Then the user sent a new message. Decide what the new message is. Return JSON only: {"message":"adds_to_it|new_job"}
+- adds_to_it: it corrects, answers, or adds a detail to that request, such as which tools to use, that there is no git, to start from scratch, or a port. It need not repeat the request's words.
+- new_job: it asks for something else, which could be done without that request.`
+
+// addsTo asks whether a message adds to an unfinished request. The general
+// relation question compares short summaries; a local model called the
+// correction "there is no git involved here" unrelated every time.
+func (e *Engine) addsTo(ctx context.Context, ledger *budget.Ledger, rec *TaskRecord, prompt string) bool {
+	user := "Request not carried out yet:\n" + clip(rec.Request, 2500) + "\n\nNew message:\n" + clip(prompt, 1200)
+	format := schemaFormat("message", orderedObject([]string{"message"}, schemaMap{"message": schemaEnum("adds_to_it", "new_job")}))
+	raw, err := e.planCall(ctx, ledger, addsToSystemPrompt, user, format, 0, 128)
+	if err != nil {
+		return false
+	}
+	var v struct {
+		Message string `json:"message"`
+	}
+	obj, ok := extractJSONObject(raw)
+	return ok && json.Unmarshal([]byte(obj), &v) == nil && v.Message == "adds_to_it"
+}
+
+// clarified is the unfinished task a follow-up adds to, when that task never
+// ran a step or changed a file: its planning stopped, so the follow-up only
+// adds to its request, such as a correction after a rejected plan.
+func (r sessionRoute) clarified() *TaskRecord {
+	if r.kind != "related" {
+		return nil
+	}
+	for _, rec := range r.related {
+		if rec.unfinished() && len(rec.Steps) == 0 && len(rec.Files) == 0 && strings.TrimSpace(rec.Request) != "" {
+			return rec
+		}
+	}
+	return nil
 }
 
 // sessionKey carries the client session (an IDE thread) for the history.
@@ -415,6 +456,12 @@ func (e *Engine) relatedTasks(ctx context.Context, ledger *budget.Ledger, prompt
 		}
 		if rec.Answer != "" {
 			fmt.Fprintf(&b, " | result: %s", clip(rec.Answer, 160))
+		}
+		if rec.unfinished() {
+			b.WriteString(" | UNFINISHED")
+			if len(rec.Open) > 0 {
+				b.WriteString(", still needs: " + clip(strings.Join(rec.Open, "; "), 160))
+			}
 		}
 		b.WriteString("\n")
 	}

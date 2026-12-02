@@ -128,6 +128,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	// task? The history records it either way.
 	h := e.history()
 	route := e.routeSession(ctx, ledger, h, goal)
+	if rec := route.clarified(); rec != nil {
+		// The earlier request is still the task. Planned alone, a
+		// correction such as "there is no git here" became a new goal.
+		userGoal = rec.Request + "\n\nAdded by the user afterwards: " + userGoal
+		goal = textutil.CompactWhitespace(userGoal)
+		ctx = context.WithValue(ctx, requestKey{}, userGoal)
+		e.emit(Event{Kind: EventPlanReady, Message: "this adds to the unfinished request: " + clip(rec.goalLine(), 160), Stats: ledger.Stats()})
+	}
 	var tracker *taskTracker
 	if h != nil {
 		var relatedIDs []string

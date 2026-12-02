@@ -336,6 +336,7 @@ var vendoredAsset = regexp.MustCompile(`(?i)(?:\.min\.(?:js|css)|[-.]bundle\.(?:
 
 var (
 	asgiApp        = regexp.MustCompile(`(?i)\b(?:fastapi|starlette|litestar)\b`)
+	fastapiCLI     = regexp.MustCompile(`(?:^|[\s/])fastapi\s+(?:run|dev)\b`)
 	asgiServer     = regexp.MustCompile(`(?i)\b(?:uvicorn|hypercorn|granian|daphne)\b|fastapi\[[^\]]*(?:standard|all)`)
 	scriptRun      = regexp.MustCompile(`python[\d.]*\s+([\w.-]+/[\w./-]+\.py)\b`)
 	installCommand = regexp.MustCompile(`(?i)(?:^|[\s;&|/])(?:pip3?|uv\s+pip)\s+install\s+([^;&|\n]*)`)
@@ -598,7 +599,14 @@ func (bp *blueprint) findProblems(root string) (design, checks []string) {
 	if isProject && bp.Run.URL != "" {
 		deps := strings.Join(bp.Dependencies, " ")
 		if asgiApp.MatchString(deps) && !asgiServer.MatchString(deps) {
-			add("the dependencies hold a web framework but no server to run it (for example uvicorn); add one")
+			// A small model that was only told to "add one" left it out
+			// round after round. A run command that names uvicorn has its
+			// own message.
+			if fastapiCLI.MatchString(bp.Run.Command) {
+				add("run.command uses the fastapi command, which needs \"fastapi[standard]\" in dependencies; list that instead of fastapi, or add \"uvicorn: the server that runs the app\" and start the app with uvicorn")
+			} else if !asgiServer.MatchString(bp.Run.Command) {
+				add("the dependencies hold a web framework but no server to run it; add \"uvicorn: the server that runs the app\" to dependencies, and start the app with it in run.command")
+			}
 		}
 	}
 	if m := scriptRun.FindStringSubmatch(bp.Run.Command); m != nil && planned[path.Dir(m[1])+"/__init__.py"] {

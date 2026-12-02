@@ -212,6 +212,48 @@ func TestUnrelatedTaskStartsFresh(t *testing.T) {
 	}
 }
 
+// Seen in a live session: a plan was rejected, the user added "there is no
+// git involved here …", that was planned alone, and the model made up a
+// "Hello, World!" program as the goal.
+func TestACorrectionAfterAnUnfinishedPlanAddsToIt(t *testing.T) {
+	cfg, reg := setupTestEnv(t)
+	cfg.AllowWrite = true
+	noWeb(t)
+	request := "build me a backend service that uses fastapi and sqlalchemy"
+	seedHistory(t, cfg.WorkspaceRoot, taskHistory{Active: "task-1", Tasks: []TaskRecord{{
+		ID: "task-1", Request: request, Status: "incomplete", Open: []string{"an approved plan"},
+		Answer: "Nothing was written, because no plan was approved.",
+	}}})
+	mock := &llm.MockProvider{Responses: []llm.ChatResponse{{Content: `{"message":"adds_to_it"}`}}}
+	var analysed string
+	mock.Answer = func(m *llm.MockProvider, req llm.ChatRequest) (llm.ChatResponse, bool) {
+		switch req.Messages[0].Content {
+		case addsToSystemPrompt:
+			return llm.ChatResponse{}, false // from the queue
+		case analysisSystemPrompt:
+			analysed = req.Messages[1].Content
+			return llm.ChatResponse{Content: `{"goal":"answer","type":"question","scope":"answer","done_when":"answered"}`}, true
+		}
+		if strings.Contains(req.Messages[0].Content, "Plan only the next") {
+			return llm.ChatResponse{Content: `{"more":false,"tasks":[{"id":"t1","goal":"Answer","tools":[]}]}`}, true
+		}
+		return llm.ChatResponse{Content: `{"done":true,"missing":""}`}, true
+	}
+	eng, err := NewEngine(cfg, mock, reg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.Run(context.Background(), "thre is no git involved here you are planning and starting from scratch"); err != nil {
+		t.Fatal(err)
+	}
+	if len(mock.Requests) != 1 || !strings.Contains(mock.Requests[0].Messages[1].Content, request) {
+		t.Fatal("after an unfinished request, the model must be asked with the whole request whether the message adds to it")
+	}
+	if !strings.Contains(analysed, request) || !strings.Contains(analysed, "Added by the user afterwards: thre is no git") {
+		t.Fatalf("the analysis must see the original request with the correction:\n%s", analysed)
+	}
+}
+
 // Wording that leans on earlier work is classified by the model.
 func TestRelationAskedWhenWordingRefersBack(t *testing.T) {
 	cfg, reg := setupTestEnv(t)
@@ -220,6 +262,7 @@ func TestRelationAskedWhenWordingRefersBack(t *testing.T) {
 		ID: "task-1", Request: "find why login fails", Status: "incomplete", Open: []string{"token expiry not checked"},
 	}}})
 	mock := &llm.MockProvider{Responses: []llm.ChatResponse{
+		{Content: `{"message":"new_job"}`}, // nothing ran, so it is asked first
 		{Content: `{"related":["task-1"]}`},
 		{Content: `{"fixed":{"goal":"explain the finding","type":"question","done_when":"explained"},"more":false,"tasks":[{"id":"t1","goal":"Explain","tools":[]}]}`},
 		{Content: "Token expiry is not checked."},
@@ -233,8 +276,8 @@ func TestRelationAskedWhenWordingRefersBack(t *testing.T) {
 	if _, err := eng.Run(context.Background(), "explain that in simpler words"); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(mock.Requests[0].Messages[0].Content, "builds on earlier tasks") {
-		t.Fatalf("expected a relation call first: %s", mock.Requests[0].Messages[0].Content)
+	if !strings.Contains(mock.Requests[1].Messages[0].Content, "builds on earlier tasks") {
+		t.Fatalf("expected a relation call: %s", mock.Requests[1].Messages[0].Content)
 	}
 	if p := planRequests(mock)[0]; !strings.Contains(p, "token expiry not checked") {
 		t.Fatalf("the open issue of the related task must reach the planner:\n%s", p)

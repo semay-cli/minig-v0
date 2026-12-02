@@ -134,6 +134,7 @@ Every goal, whether it comes from the terminal, an IDE, or HTTP, goes through fo
 - Any other prompt is routed against `.minig/history.json`:
   - `continue`, `keep going`, `next`, or `resume` picks the unfinished task up at its first step that has not run.
   - A follow-up of earlier work starts from that work's `COMPACT_CONTEXT`. A prompt counts as a follow-up when it names a file an earlier task changed, or when the model confirms that wording such as "now also…" builds on an earlier task.
+  - A message after an unfinished task that never ran a step, such as a rejected plan, is checked with one direct model question: does it add to that request, or ask for a different job? A correction such as "there is no git here, start from scratch" then adds to the request, and planning starts again from the original request with the correction added. Before, it was planned alone, and the model made up a goal.
   - Anything else is a new task.
 - A request over 800 characters is read part by part, so a requirement in its middle is not dropped.
 
