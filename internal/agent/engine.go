@@ -61,6 +61,10 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	if goal == "" {
 		return RunResult{}, errors.New("user goal must not be empty")
 	}
+	// A pasted or linked API spec would push the user's instruction out of
+	// every clipped prompt; the planner gets a summary of it instead.
+	userGoal, ctx = e.liftSpec(ctx, userGoal)
+	goal = textutil.CompactWhitespace(userGoal)
 
 	ctx = builtin.WithBoard(ctx, builtin.NewBoard())
 	// Every prompt is a new task: an old TODO.md only guides a request that

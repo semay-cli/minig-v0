@@ -113,6 +113,7 @@ type blueprint struct {
 	Research     []researchNote `json:"research,omitempty"`
 	Facts        string         `json:"facts,omitempty"`
 	Database     string         `json:"database,omitempty"`
+	API          string         `json:"api,omitempty"` // summary of the API spec the request gave
 
 	Architecture textList      `json:"architecture"`
 	Dependencies textList      `json:"dependencies"`
@@ -155,7 +156,9 @@ func (bp *blueprint) normalize() {
 		if p == "" {
 			return ""
 		}
-		return path.Clean(p)
+		// .minig is minig's own folder, never a place for project files;
+		// a model that saw it named took it for the project root.
+		return strings.TrimPrefix(path.Clean(p), ".minig/")
 	}
 	for i := range bp.Files {
 		f := &bp.Files[i]

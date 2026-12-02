@@ -437,6 +437,9 @@ func (b *planBuild) filePrompt(f planFile, problem string, depBytes int) string 
 	if path.Ext(f.Path) == ".py" {
 		p.WriteString(b.importable())
 	}
+	if bp.API != "" {
+		p.WriteString("\n" + textutil.TruncateBytes(bp.API, 9000) + "\n")
+	}
 	if bp.Database != "" && usesData.MatchString(f.Path+" "+f.Purpose) {
 		p.WriteString("\n" + bp.Database)
 	}

@@ -166,6 +166,14 @@ func (a *analysis) addRequirement(text, source string) {
 // is the requirement, so planning still happens.
 func (e *Engine) analyse(ctx context.Context, ledger *budget.Ledger, request string, long []string, ev string) *analysis {
 	user := "Request:\n" + clip(request, maxAnalysisRequest)
+	if spec := apiSpecFrom(ctx); spec != "" {
+		// The endpoints, so the requirements follow the spec; the schemas
+		// are for the design.
+		if from, to := strings.Index(spec, "Schemas ("), strings.Index(spec, "Endpoints ("); from > 0 && to > from {
+			spec = spec[:from] + spec[to:]
+		}
+		user += "\n\n" + textutil.TruncateBytes(spec, 6000)
+	}
 	if len(long) > 0 {
 		user += "\n\nRequirements read from the whole request:\n- " + strings.Join(long, "\n- ")
 	}
@@ -695,7 +703,7 @@ func (e *Engine) draftBlueprint(ctx context.Context, ledger *budget.Ledger, bp *
 			continue
 		}
 		next.TaskID, next.Request, next.Goal, next.Scope = bp.TaskID, bp.Request, bp.Goal, bp.Scope
-		next.Requirements, next.Research, next.Facts, next.Database = bp.Requirements, bp.Research, bp.Facts, bp.Database
+		next.Requirements, next.Research, next.Facts, next.Database, next.API = bp.Requirements, bp.Research, bp.Facts, bp.Database, bp.API
 		next.Rounds = round
 		current = next
 		if added := current.pythonEnv(e.cfg.WorkspaceRoot); len(added) > 0 {
@@ -854,6 +862,9 @@ func (e *Engine) designBrief(bp *blueprint, evidence string) string {
 	if bp.Database != "" {
 		b.WriteString("\n" + bp.Database)
 	}
+	if bp.API != "" {
+		b.WriteString("\n" + bp.API)
+	}
 	if text := researchText(bp.Research, 5000); text != "" {
 		b.WriteString("\n" + text)
 	}
@@ -869,6 +880,7 @@ func (e *Engine) deepPlan(ctx context.Context, ledger *budget.Ledger, a *analysi
 		Requirements: a.Items, Research: notes,
 		Facts:    machineFacts(ctx, request),
 		Database: e.databaseContext(ctx, ledger, request, a),
+		API:      apiSpecFrom(ctx),
 	}
 	if strings.Contains(bp.Facts, "IN USE") {
 		e.emit(Event{Kind: EventPlanReady, Message: "a port the request names is in use by another program; the build can be planned and written, but not checked until it is free", Stats: ledger.Stats()})

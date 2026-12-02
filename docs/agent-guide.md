@@ -159,6 +159,7 @@ Any other request continues as before.
 - a web search for a program error quoted in the request.
 
 **Deep planning (writes on).** With `--write` in `local` mode, every new request is planned before anything is written:
+0. **API spec.** A Swagger or OpenAPI JSON spec pasted into the request, or at a local URL it names, is set aside and summarized: endpoints, schemas, and security. Your instruction stays the request, so put it before or after the spec. YAML specs are not read.
 1. **Analyse.** The model sorts the request into `answer`, `change`, or `project`, and splits it into numbered requirements. Text labelled `Done When:` or `Constraints:` is kept word for word.
 2. **Research.** The model's searches run and a relevant page is read for each when one can be. Hosts, ports, and names from your URLs are removed from each search. A project always does research.
 3. **Ground.** Go adds the installed runtimes, whether the named port is free, and the columns of the live tables the model picks with `db_graphql`. It reads structure, never rows.
