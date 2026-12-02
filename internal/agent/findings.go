@@ -56,9 +56,10 @@ func (q *inquiry) cite(id string) (kind, text string, ok bool) {
 	return p.kind, p.lines[line-1], true
 }
 
-// valid keeps the ids that exist. shown is true when a runtime result line,
-// not just a lookup, is among them.
-func (q *inquiry) valid(ids []string) (out []string, shown bool) {
+// valid keeps the ids that exist. runtime is true when a runtime result
+// line, not just a lookup, is among them; mine when such a line is also known
+// to be about the reported account or request.
+func (q *inquiry) valid(ids []string) (out []string, runtime, mine bool) {
 	for _, id := range ids {
 		id = strings.Trim(strings.TrimSpace(id), "[]()")
 		kind, _, ok := q.cite(id)
@@ -66,12 +67,19 @@ func (q *inquiry) valid(ids []string) (out []string, shown bool) {
 			continue
 		}
 		out = append(out, id)
-		shown = shown || (kind == kindRuntime && strings.Contains(id, "."))
+		if kind == kindRuntime && strings.Contains(id, ".") {
+			runtime = true
+			n, _ := strconv.Atoi(strings.TrimPrefix(strings.SplitN(id, ".", 2)[0], "E"))
+			mine = mine || q.proofs[n-1].mine
+		}
 	}
-	return out, shown
+	return out, runtime, mine
 }
 
 func (q *inquiry) report(ctx context.Context) (RunResult, error) {
+	if q.reported() && !slices.ContainsFunc(q.proofs, func(p proof) bool { return p.mine && len(p.lines) > 0 }) && slices.ContainsFunc(q.proofs, func(p proof) bool { return p.kind == kindRuntime }) {
+		q.gaps = append(q.gaps, "No log or trace line was found for the reported account or request. Failures in the evidence may be other people's.")
+	}
 	if len(q.proofs) == 0 {
 		return q.result("incomplete", "Nothing could be checked, so there is no evidence about this login problem.\n\n"+q.gapText()), nil
 	}
@@ -122,6 +130,22 @@ func (q *inquiry) status() string {
 func (q *inquiry) findings(r signInReport) string {
 	var b strings.Builder
 	var unproven, next []string
+	// The model can repeat a point, or one that "Not checked" already
+	// lists. Each is written once.
+	said := map[string]bool{}
+	for _, g := range q.gaps {
+		said[sameText(g)] = true
+	}
+	fresh := func(text string) bool {
+		key := sameText(text)
+		for earlier := range said {
+			if similar(key, earlier) {
+				return false
+			}
+		}
+		said[key] = true
+		return true
+	}
 	// seen also covers model text that repeats a write suggestion.
 	dropped := false
 	keep := func(text string, most int) string {
@@ -149,12 +173,14 @@ func (q *inquiry) findings(r signInReport) string {
 	written := 0
 	for _, f := range r.Findings {
 		text := show(f.Text, 500)
-		ids, _ := q.valid(f.Evidence)
+		ids, _, _ := q.valid(f.Evidence)
 		if text == "" {
 			continue
 		}
 		if len(ids) == 0 {
-			unproven = append(unproven, text)
+			if fresh(text) {
+				unproven = append(unproven, text)
+			}
 			continue
 		}
 		b.WriteString("- " + text + "\n")
@@ -169,7 +195,7 @@ func (q *inquiry) findings(r signInReport) string {
 	written = 0
 	for _, c := range r.Causes {
 		text := show(c.Cause, 500)
-		ids, shown := q.valid(c.Evidence)
+		ids, shown, mine := q.valid(c.Evidence)
 		if text == "" {
 			continue
 		}
@@ -180,6 +206,9 @@ func (q *inquiry) findings(r signInReport) string {
 		case confidence == "confirmed" && !shown:
 			// Stored state and code show what could happen, not what did.
 			confidence = "likely; no log, trace, or metric line confirms it"
+		case confidence == "confirmed" && q.reported() && !mine:
+			// Someone else's failure can look the same and still differ.
+			confidence = "likely; the cited lines are not shown to be about this account or request"
 		case confidence != "confirmed" && confidence != "likely":
 			confidence = "possible"
 		}
@@ -195,7 +224,7 @@ func (q *inquiry) findings(r signInReport) string {
 	}
 
 	for _, text := range r.NotConfirmed {
-		if text = show(text, 400); text != "" {
+		if text = show(text, 400); text != "" && fresh(text) {
 			unproven = append(unproven, text)
 		}
 	}
@@ -203,7 +232,7 @@ func (q *inquiry) findings(r signInReport) string {
 		b.WriteString("\n## Not confirmed\n\n- " + strings.Join(unproven, "\n- ") + "\n")
 	}
 	for _, text := range r.NextChecks {
-		if text = keep(text, 400); text != "" {
+		if text = keep(text, 400); text != "" && fresh(text) {
 			next = append(next, text)
 		}
 	}
@@ -215,6 +244,39 @@ func (q *inquiry) findings(r signInReport) string {
 	}
 	b.WriteString("\n" + q.gapText() + q.checksText())
 	return b.String()
+}
+
+// sameText reduces a text to its words, so that a repeat in other words is
+// found too: each word of four letters or more, without case or punctuation,
+// in a fixed order.
+func sameText(text string) string {
+	var words []string
+	for _, w := range wordPattern.FindAllString(strings.ToLower(text), -1) {
+		if len(w) >= 4 && !slices.Contains(words, w) && w != "because" && w != "could" {
+			words = append(words, w)
+		}
+	}
+	slices.Sort(words)
+	return strings.Join(words, " ")
+}
+
+// similar is true when most of the words of the shorter text are in the
+// other one.
+func similar(a, b string) bool {
+	x, y := strings.Fields(a), strings.Fields(b)
+	if len(x) > len(y) {
+		x, y = y, x
+	}
+	if len(x) == 0 {
+		return len(y) == 0
+	}
+	shared := 0
+	for _, w := range x {
+		if slices.Contains(y, w) {
+			shared++
+		}
+	}
+	return shared*10 >= len(x)*7
 }
 
 func (q *inquiry) gapText() string {

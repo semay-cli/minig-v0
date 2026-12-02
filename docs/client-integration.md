@@ -479,7 +479,7 @@ A short form gives better reports than an empty box. Put only what the user fill
 | Field | Example | Why |
 |---|---|---|
 | Username, email, or user id | `clerk` | Finds the account and its log lines |
-| When it happened, **with the time zone** | `2026-01-31 11:05 +03:00` | minig searches 15 minutes before and after. Without a time, it searches the last 24 hours. |
+| When it happened, **with the time zone** | `2026-01-31 11:05 +03:00` | minig searches 15 minutes before and after it. For "since" a time, it searches until now. Without a time, or with a vague one such as "this morning", it searches the last 24 hours. |
 | The exact error or status | `401 invalid issuer` | Is searched for in the logs and the code |
 | Request id or trace id | `4bf92f35…` | The fastest way to the failure |
 | App or device | `Android app 3.2` | Helps to choose the service |
@@ -504,7 +504,7 @@ The answer has these sections; some appear only when they are needed:
 |---|---|
 | **What is happening** | The model's summary. Compare it with the evidence. |
 | **Evidence** | Each finding, with the stored lines it rests on, such as `E2.1` |
-| **Most likely causes** | **confirmed** needs at least one cited log, trace, or metric line. **likely** and **possible** are not proved. minig checks that such a line is cited. It cannot check that the line really proves the cause. |
+| **Most likely causes** | **confirmed** needs at least one cited log, trace, or metric line, and when an account is named, a line known to be about that account. **likely** and **possible** are not proved. minig checks that such a line is cited. It cannot check that the line really proves the cause. |
 | **Not confirmed** | What the evidence does not prove |
 | **Next checks** | What a person should read next |
 | **Not checked** | **Important:** sources that were missing or failed |

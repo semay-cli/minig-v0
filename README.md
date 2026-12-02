@@ -313,7 +313,7 @@ Every run goes through four stages. Go collects facts, runs commands, and enforc
 
 **Login problems.** A report such as `clerk cannot log in since 11:00, they get a 401. Why?` is investigated in a fixed order: the account (GraphQL), then logs, traces, and metrics (LGTM), then the code and its recent changes (GitLab).
 - The model chooses each lookup, and Go runs it. Ids, paths, and commits must come from the report or from earlier results. Searches for the account's known identifiers or recognised personal data are not sent to GitLab.
-- Findings cite stored result lines such as `E2.1`, and Go prints those lines. A cause is marked confirmed only when a log, trace, or metric line is cited.
+- Findings cite stored result lines such as `E2.1`, and Go prints those lines. A cause is marked confirmed only when a log, trace, or metric line is cited. When the report names an account, request, or trace, that line must also be known to be about it, so another person's failure that looks the same is never called the cause.
 - Every source is only read. Recognised secrets and personal data are masked. Sources that are missing or fail are listed under "Not checked".
 
 Any other request continues as before.

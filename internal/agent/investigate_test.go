@@ -102,7 +102,7 @@ func TestLoginProblemIsInvestigatedInOrder(t *testing.T) {
 	lgtm, gitlab := loginSources()
 	eng, mock := signInEngine(t, db, lgtm, gitlab,
 		`{"source":"signin","tables":["iam.users"]}`,
-		`{"account":"jane@example.test","trace_id":"made-up-trace","error":"403","start":"2026-01-31T11:00:00+03:00","end":""}`,
+		`{"account":"jane@example.test","trace_id":"made-up-trace","error":"403","start":"2026-01-31T11:00:00+03:00","end":"2026-01-31T11:00:00+03:00"}`,
 		`{"next":"find","text":"jane@example.test"}`,
 		`{"next":"answer"}`,
 		`{"next":"trace","trace_id":"`+strings.Repeat("ab", 16)+`"}`,     // invented
@@ -121,7 +121,7 @@ func TestLoginProblemIsInvestigatedInOrder(t *testing.T) {
 		  "findings":[{"text":"The login was rejected because the account is locked","evidence":["E2.1","E99"]},{"text":"The office network is slow","evidence":["E9.9"]}],
 		  "causes":[{"cause":"The account is locked","confidence":"confirmed","evidence":["[E2.1]","E3.1"],"fix":"Ask the account owner's administrator to review the lock"},
 		            {"cause":"The new limit locks accounts early","confidence":"confirmed","evidence":["E6.1"],"fix":"Open a merge request that reverts the commit"}],
-		  "not_confirmed":["Who locked the account"],
+		  "not_confirmed":["Who locked the account","who locked the account.","Metrics were not checked: Mimir is not configured","The metrics were not checked because Mimir is not configured (Not read)."],
 		  "next_checks":["Read the failed attempts before 08:00","Run the unlockUser mutation in GraphQL"]}`,
 	)
 	res, err := eng.Run(context.Background(), "jane@example.test cannot log in since 11:00 today, she gets a 403. Why?")
@@ -133,7 +133,7 @@ func TestLoginProblemIsInvestigatedInOrder(t *testing.T) {
 		"- The login was rejected because the account is locked\n  - E2.1: `2026-01-31T08:00:00Z [app=auth] login rejected status=403 reason=account_locked user=j***@example.test",
 		"1. **The account is locked** (confirmed)\n  - E2.1 (shown above)\n  - E3.1: ",
 		"2. **The new limit locks accounts early** (likely; no log, trace, or metric line confirms it)",
-		"## Not confirmed\n\n- The office network is slow\n- Who locked the account",
+		"## Not confirmed\n\n- The office network is slow\n- Who locked the account\n\n## Next",
 		"- Read the failed attempts before 08:00",
 		"A suggestion to change data was left out",
 		"Metrics were not checked: Mimir is not configured",
@@ -241,11 +241,57 @@ func TestOtherRequestsAreNotLoginProblems(t *testing.T) {
 	}
 }
 
+// Seen in a live run: no line for the account was found, a broader search
+// found another user's failure, and it was called the confirmed cause.
+func TestAnotherPersonsFailureDoesNotConfirmACause(t *testing.T) {
+	lgtm, gitlab := loginSources()
+	other := "Logs {app=\"auth\"}: 1 line(s)\n2026-01-31T08:00:00Z [app=auth] login rejected status=401 reason=invalid_issuer user=a***@example.test trace_id=" + testTrace + "\n"
+	lgtm.answers["logs"] = other
+	eng, _ := signInEngine(t, nil, lgtm, gitlab,
+		`{"source":"signin"}`,
+		`{"account":"clerk","start":"2026-01-31T11:00:00+03:00","end":"2026-01-31T11:00:00+03:00"}`,
+		`{"next":"logs","selector":[{"label":"app","value":"auth"}],"contains":[],"any":["401","invalid"]}`,
+		`{"next":"trace","trace_id":"`+testTrace+`"}`,
+		`{"next":"done"}`,
+		`{"next":"search","project":"group/auth","text":"invalid_issuer"}`,
+		`{"next":"commits","project":"group/auth","path":""}`,
+		`{"next":"done"}`,
+		`{"summary":"clerk is rejected for an invalid issuer.","findings":[],"causes":[{"cause":"Invalid issuer","confidence":"confirmed","evidence":["E2.1","E3.1"],"fix":""}],"not_confirmed":[],"next_checks":[]}`,
+	)
+	res, err := eng.Run(context.Background(), "clerk cannot log in, why?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"**Invalid issuer** (likely; the cited lines are not shown to be about this account or request)",
+		"No log or trace line was found for the reported account or request",
+	} {
+		if !strings.Contains(res.Answer, want) {
+			t.Errorf("missing %q in:\n%s", want, res.Answer)
+		}
+	}
+	// The model is told which lines can be someone else's.
+	q := &inquiry{people: []string{"clerk"}, proofs: []proof{{id: "E1", kind: kindRuntime, head: "Logs", lines: []string{"x"}}}}
+	if !strings.Contains(q.evidenceText(), "can be other people's") {
+		t.Fatal(q.evidenceText())
+	}
+	// A lookup that required the account, and its trace, are about it.
+	q.proofs = nil
+	if !q.aboutReport(map[string]any{"action": "logs", "contains": textList{"401", "Clerk"}}) || q.aboutReport(map[string]any{"action": "logs", "contains": textList{"401"}, "any": textList{"clerk", "x"}}) {
+		t.Fatal("logs")
+	}
+	q.proofs = []proof{{kind: kindRuntime, mine: true, lines: []string{"trace_id=" + testTrace}}}
+	if !q.aboutReport(map[string]any{"action": "trace", "trace_id": testTrace}) || q.aboutReport(map[string]any{"action": "trace", "trace_id": strings.Repeat("ab", 16)}) {
+		t.Fatal("trace")
+	}
+}
+
 func TestTimeWindow(t *testing.T) {
 	now := time.Date(2026, 1, 31, 12, 0, 0, 0, time.UTC)
 	for _, c := range []struct{ start, end, want string }{
-		{"2026-01-31T11:00:00+03:00", "", "2026-01-31T07:45:00Z to 2026-01-31T08:15:00Z"},
+		{"2026-01-31T11:00:00+03:00", "2026-01-31T11:00:00+03:00", "2026-01-31T07:45:00Z to 2026-01-31T08:15:00Z"},
 		{"2026-01-31T11:50:00Z", "2026-01-31T11:55:00Z", "2026-01-31T11:35:00Z to 2026-01-31T12:00:00Z"},
+		{"2026-01-31T08:00:00+03:00", "", "2026-01-31T04:45:00Z to 2026-01-31T12:00:00Z"}, // since 8:00
 		{"", "", "2026-01-30T12:00:00Z to 2026-01-31T12:00:00Z"},
 		{"2027-01-01T00:00:00Z", "", "2026-01-30T12:00:00Z to 2026-01-31T12:00:00Z"},
 		{"2025-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-30T12:00:00Z to 2026-01-31T12:00:00Z"},
@@ -271,7 +317,7 @@ func TestWriteAdviceIsRecognised(t *testing.T) {
 	}
 	// Runtime proof needs a result line. A lookup alone does not prove it.
 	q := &inquiry{proofs: []proof{{id: "E1", kind: kindRuntime, head: "Logs: 0 line(s)"}, {id: "E2", kind: kindAccount, head: "users", lines: []string{"{}"}}}}
-	if ids, shown := q.valid([]string{"E1", "E2.1", "E1.1", "E0", "x"}); strings.Join(ids, " ") != "E1 E2.1" || shown {
+	if ids, shown, _ := q.valid([]string{"E1", "E2.1", "E1.1", "E0", "x"}); strings.Join(ids, " ") != "E1 E2.1" || shown {
 		t.Fatalf("ids=%v shown=%t", ids, shown)
 	}
 	if builtin.MaskPII(show("a@example.test", 5)) != show("a@example.test", 5) {
