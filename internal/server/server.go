@@ -25,6 +25,7 @@ type Server struct {
 	provider llm.Provider
 	tools    *tool.Registry
 	mux      *http.ServeMux
+	verifier tokenVerifier
 }
 
 // NewServer constructs an HTTP Server configured with the agent runtime components.
@@ -46,9 +47,18 @@ func NewServer(cfg config.Config, provider llm.Provider, tools *tool.Registry) (
 	return s, nil
 }
 
+// RequireTokens protects every route but /v1/health with OAuth2 bearer
+// tokens checked by v (auth.Verifier).
+func (s *Server) RequireTokens(v tokenVerifier) {
+	s.verifier = v
+}
+
 // Handler returns the underlying http.Handler wrapped with authentication middleware.
 func (s *Server) Handler() http.Handler {
-	return authMiddleware(s.cfg.APIKey, s.mux)
+	if s.verifier == nil {
+		return authMiddleware(s.cfg.APIKey, nil, s.mux)
+	}
+	return authMiddleware(s.cfg.APIKey, s.verifier, s.mux)
 }
 
 func (s *Server) registerRoutes() {

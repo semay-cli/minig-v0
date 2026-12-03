@@ -36,9 +36,32 @@ type Config struct {
 	AllowWrite          bool          `json:"allow_write"`
 	AllowRemoteLLM      bool          `json:"allow_remote_llm"`
 	MaxRetries          int           `json:"max_retries"`
+	// Keycloak protects the HTTP API (minig serve) with OAuth2 bearer
+	// tokens, read from the same KEYCLOAK_* variables as db-introspect.
+	Keycloak KeycloakConfig `json:"keycloak"`
 	// MaxAuthorPasses bounds how many passes a planned build runs before it
 	// returns. 0 keeps going until the plan is finished or the client cancels.
 	MaxAuthorPasses int `json:"max_author_passes"`
+}
+
+// KeycloakConfig is the realm and client whose tokens the HTTP API accepts.
+type KeycloakConfig struct {
+	Enabled           bool          `json:"enabled"`
+	CertificateURL    string        `json:"certificate_url"`
+	Issuer            string        `json:"issuer"`
+	ClientID          string        `json:"client_id"`
+	RequiredRole      string        `json:"required_role,omitempty"`
+	JWKSRefresh       time.Duration `json:"jwks_refresh_interval,omitempty"`
+	AllowInsecureHTTP bool          `json:"allow_insecure_http,omitempty"`
+}
+
+// Check is why Keycloak protection cannot start, or nil. It is only checked
+// for the HTTP server, so the other modes are not stopped by these settings.
+func (k KeycloakConfig) Check() error {
+	if k.Enabled && (strings.TrimSpace(k.CertificateURL) == "" || strings.TrimSpace(k.Issuer) == "" || strings.TrimSpace(k.ClientID) == "") {
+		return errors.New("KEYCLOAK_CERTIFICATE_URL, KEYCLOAK_ISSUER, and KEYCLOAK_CLIENT_ID are required when Keycloak authentication is enabled")
+	}
+	return nil
 }
 
 // Default returns conservative, resource-efficient defaults tuned for local GGUF models.
@@ -109,6 +132,10 @@ func LoadFromEnv() (Config, error) {
 
 	if v := strings.TrimSpace(os.Getenv("MINIG_API_KEY")); v != "" {
 		cfg.APIKey = v
+	}
+
+	if err := loadKeycloak(&cfg.Keycloak); err != nil {
+		return Config{}, err
 	}
 
 	if v := strings.TrimSpace(os.Getenv("MINIG_SERVER_HOST")); v != "" {
@@ -254,6 +281,36 @@ func validateLlamaURL(raw string, allowRemote bool) (string, error) {
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
 	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+// loadKeycloak reads the KEYCLOAK_* variables db-introspect uses. Setting
+// the certificate URL turns protection on unless KEYCLOAK_ENABLED says no.
+func loadKeycloak(k *KeycloakConfig) error {
+	for name, field := range map[string]*string{
+		"KEYCLOAK_CERTIFICATE_URL": &k.CertificateURL,
+		"KEYCLOAK_ISSUER":          &k.Issuer,
+		"KEYCLOAK_CLIENT_ID":       &k.ClientID,
+		"KEYCLOAK_REQUIRED_ROLE":   &k.RequiredRole,
+	} {
+		if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+			*field = v
+		}
+	}
+	_, explicit := os.LookupEnv("KEYCLOAK_ENABLED")
+	if strings.TrimSpace(os.Getenv("KEYCLOAK_CERTIFICATE_URL")) != "" && !explicit {
+		k.Enabled = true
+	}
+	var err error
+	if k.Enabled, err = envBool("KEYCLOAK_ENABLED", k.Enabled); err != nil {
+		return err
+	}
+	if k.AllowInsecureHTTP, err = envBool("KEYCLOAK_ALLOW_INSECURE_HTTP", k.AllowInsecureHTTP); err != nil {
+		return err
+	}
+	if k.JWKSRefresh, err = envDuration("KEYCLOAK_JWKS_REFRESH_INTERVAL", k.JWKSRefresh); err != nil {
+		return err
+	}
+	return nil
 }
 
 func envInt(key string, fallback int) (int, error) {

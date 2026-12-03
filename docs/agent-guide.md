@@ -100,6 +100,8 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_ALLOW_WRITE` | `--write` | Allow file edits and `workspace_terminal` |
 | `MINIG_ALLOW_REMOTE_LLM` | `--allow-remote` | Allow a non-loopback model URL |
 | `MINIG_API_KEY` | | Bearer token callers must send to `minig serve` |
+| `KEYCLOAK_CERTIFICATE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` | | Require Keycloak OAuth2 access tokens on `minig serve` (see Keycloak / OAuth2 bearer-token protection) |
+| `KEYCLOAK_ENABLED`, `KEYCLOAK_REQUIRED_ROLE`, `KEYCLOAK_JWKS_REFRESH_INTERVAL`, `KEYCLOAK_ALLOW_INSECURE_HTTP` | auto, none, `15m`, `false` | Turn protection off or on, require a role, set the key refresh interval, allow an `http://` certificate URL |
 | `MINIG_SERVER_HOST` | `--host` | Bind address for the HTTP API |
 | `MINIG_SERVER_PORT` | `--port` | HTTP port (default 8080) |
 | `MINIG_MAX_MICRO_TASKS` | `--max-tasks` | Cap on steps per run, including fix and verify steps (1–80, default 40) |
@@ -422,6 +424,30 @@ minig serve --host 127.0.0.1 --port 8090
 ```
 
 `minig serve` sets `workspace_mode=none` unless you also pass `--workspace` or `--workspace-mode`. It does not read `.git` and it does not register `write_file` or the other project tools. `GET /v1/health` stays open even when `MINIG_API_KEY` is set. Every other route then requires `Authorization: Bearer change-me`.
+
+### Keycloak / OAuth2 bearer-token protection
+
+`minig serve` can require OAuth2 access tokens from a Keycloak realm, using the same variables as db-introspect, so one `.env` can serve both. Setting `KEYCLOAK_CERTIFICATE_URL` turns protection on unless `KEYCLOAK_ENABLED=false` is set:
+
+```bash
+export KEYCLOAK_CERTIFICATE_URL="https://keycloak.example.com/realms/myrealm/protocol/openid-connect/certs"
+export KEYCLOAK_ISSUER="https://keycloak.example.com/realms/myrealm"
+export KEYCLOAK_CLIENT_ID="my-client"
+# Optional: require a realm or client role on every request.
+# export KEYCLOAK_REQUIRED_ROLE="agent-user"
+# Optional: how often the signing keys are fetched again (default 15m).
+# export KEYCLOAK_JWKS_REFRESH_INTERVAL="15m"
+minig serve --host 127.0.0.1 --port 8090
+```
+
+Every route but `GET /v1/health` then requires `Authorization: Bearer <access-token>`. minig checks the token locally and calls Keycloak only for the public keys:
+- The signature must match a key from the certificate URL. RS, PS and ES algorithms at 256, 384 and 512 bits are accepted; `none` and HMAC tokens are refused, and the token's `alg` must match its key.
+- `exp` must be in the future, and `nbf` and `iat` must not be in the future.
+- `iss` must equal `KEYCLOAK_ISSUER` exactly. This matters when one Keycloak URL has `/auth` and another does not.
+- The client must be in `aud`, or be `azp`.
+- With `KEYCLOAK_REQUIRED_ROLE`, the role must be in `realm_access.roles` or `resource_access.<client>.roles`.
+
+The keys are fetched at startup, and a URL that cannot be read stops the server. They are fetched again after the refresh interval. A token with an unknown `kid` (Keycloak rotated its keys) causes at most one extra fetch every 30 seconds. An `http://` certificate URL needs `KEYCLOAK_ALLOW_INSECURE_HTTP=true`; use HTTPS in production. If `MINIG_API_KEY` is also set, that static key is still accepted beside tokens. A failed check answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` and does not say which check failed. The same settings can go under `"keycloak"` in `~/.config/minig/config.json`, using the keys `enabled`, `certificate_url`, `issuer`, `client_id`, `required_role`, `jwks_refresh_interval` and `allow_insecure_http`.
 
 Bind `0.0.0.0` only on a network you trust. The default host in config is `0.0.0.0`. Prefer `127.0.0.1` on a laptop.
 
@@ -799,7 +825,7 @@ File tools resolve every path under the workspace root and reject symlink escape
 |---|---|
 | `llama URL must use localhost` | The URL is not loopback. Pass `--allow-remote`, or use `127.0.0.1`. |
 | `address already in use` on serve | `llama-server` is already on that port. Start minig with `--port 8090`. |
-| HTTP 401 from minig | Send `Authorization: Bearer` with the same value as `MINIG_API_KEY`. `/v1/health` does not need it. |
+| HTTP 401 from minig | Send `Authorization: Bearer` with the same value as `MINIG_API_KEY`, or a Keycloak access token for the configured issuer and client when Keycloak protection is on. `/v1/health` does not need it. |
 | `goal or prompt is required` | The JSON body needs `prompt` or `goal`. |
 | `this server has no local workspace` | The request asked for `workspace_mode=local` but the process was started with `minig serve` and no `--workspace`. |
 | `allowed_tools matched no registered tools` | The names are not in this mode. `write_file` does not exist in `none`. |

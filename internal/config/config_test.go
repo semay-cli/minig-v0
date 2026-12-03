@@ -96,3 +96,25 @@ func TestValidateRejectsInvalidBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestKeycloakSettingsUseDBIntrospectNames(t *testing.T) {
+	t.Setenv("KEYCLOAK_CERTIFICATE_URL", "https://kc.test/realms/r/protocol/openid-connect/certs")
+	t.Setenv("KEYCLOAK_ISSUER", "https://kc.test/realms/r")
+	t.Setenv("KEYCLOAK_CLIENT_ID", "minig")
+	t.Setenv("KEYCLOAK_JWKS_REFRESH_INTERVAL", "5m")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := cfg.Keycloak
+	if !k.Enabled || k.ClientID != "minig" || k.JWKSRefresh.Minutes() != 5 || k.Check() != nil {
+		t.Fatalf("keycloak = %+v", k)
+	}
+	t.Setenv("KEYCLOAK_ENABLED", "false")
+	if cfg, err = LoadFromEnv(); err != nil || cfg.Keycloak.Enabled {
+		t.Fatalf("an explicit false turns it off: %+v %v", cfg.Keycloak, err)
+	}
+	if (KeycloakConfig{Enabled: true, Issuer: "x"}).Check() == nil {
+		t.Fatal("missing settings are an error when enabled")
+	}
+}

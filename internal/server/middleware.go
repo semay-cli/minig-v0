@@ -1,11 +1,16 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
+
+	"github.com/semay-cli/minig-v0/internal/auth"
 )
 
 // LLMOverride captures per-request LLM backend configuration.
@@ -38,11 +43,18 @@ func extractLLMConfig(r *http.Request, bodyCfg *LLMOverride) LLMOverride {
 	return out
 }
 
-// authMiddleware enforces bearer token authentication when apiKey is configured.
-// GET /v1/health is always permitted without auth for liveness probes.
-func authMiddleware(apiKey string, next http.Handler) http.Handler {
+// tokenVerifier checks an OAuth2 bearer token (auth.Verifier).
+type tokenVerifier interface {
+	Verify(ctx context.Context, raw string) (*auth.Principal, error)
+}
+
+// authMiddleware enforces bearer authentication when an API key or a token
+// verifier is configured. With a verifier, the bearer is an OAuth2 access
+// token checked against the Keycloak realm; a configured API key is still
+// accepted as well. GET /v1/health is always permitted for liveness probes.
+func authMiddleware(apiKey string, verifier tokenVerifier, next http.Handler) http.Handler {
 	requiredKey := strings.TrimSpace(apiKey)
-	if requiredKey == "" {
+	if requiredKey == "" && verifier == nil {
 		return next
 	}
 
@@ -53,20 +65,36 @@ func authMiddleware(apiKey string, next http.Handler) http.Handler {
 			return
 		}
 
-		authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
-		expectedBearer := "Bearer " + requiredKey
-
-		if authHeader != expectedBearer {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: invalid or missing Bearer token",
-			})
+		parts := strings.Fields(r.Header.Get("Authorization"))
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+			unauthorized(w, `Bearer realm="minig"`, "unauthorized: invalid or missing Bearer token")
 			return
 		}
-
-		next.ServeHTTP(w, r)
+		token := parts[1]
+		if requiredKey != "" && subtle.ConstantTimeCompare([]byte(token), []byte(requiredKey)) == 1 {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if verifier == nil {
+			unauthorized(w, `Bearer realm="minig"`, "unauthorized: invalid or missing Bearer token")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		principal, err := verifier.Verify(ctx, token)
+		cancel()
+		if err != nil {
+			unauthorized(w, `Bearer error="invalid_token"`, "unauthorized: invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})
+}
+
+func unauthorized(w http.ResponseWriter, challenge, message string) {
+	w.Header().Set("WWW-Authenticate", challenge)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
 
 // generateRunID produces a unique 16-byte hex identifier for request tracing.

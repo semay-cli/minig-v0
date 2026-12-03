@@ -17,6 +17,7 @@ import (
 
 	"github.com/semay-cli/minig-v0/internal/acp"
 	"github.com/semay-cli/minig-v0/internal/agent"
+	"github.com/semay-cli/minig-v0/internal/auth"
 	"github.com/semay-cli/minig-v0/internal/command"
 	"github.com/semay-cli/minig-v0/internal/config"
 	"github.com/semay-cli/minig-v0/internal/llm/llamacpp"
@@ -183,6 +184,26 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		srv, err := server.NewServer(cfg, client, reg)
 		if err != nil {
 			return err
+		}
+		if cfg.Keycloak.Enabled {
+			if err := cfg.Keycloak.Check(); err != nil {
+				return err
+			}
+			verifier, err := auth.New(auth.Config{
+				JWKSURL: cfg.Keycloak.CertificateURL, Issuer: cfg.Keycloak.Issuer, ClientID: cfg.Keycloak.ClientID,
+				RequiredRole: cfg.Keycloak.RequiredRole, RefreshInterval: cfg.Keycloak.JWKSRefresh, AllowInsecureHTTP: cfg.Keycloak.AllowInsecureHTTP,
+			})
+			if err != nil {
+				return fmt.Errorf("initialize Keycloak authentication: %w", err)
+			}
+			warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err = verifier.Warm(warmCtx)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("load Keycloak signing keys: %w", err)
+			}
+			srv.RequireTokens(verifier)
+			fmt.Fprintf(stderr, "OAuth2 bearer tokens required (issuer %s, client %s); /v1/health stays public\n", verifier.Issuer(), cfg.Keycloak.ClientID)
 		}
 
 		addr := net.JoinHostPort(cfg.ServerHost, strconv.Itoa(port))

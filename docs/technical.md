@@ -724,7 +724,8 @@ Pull request contents that reviewers expect:
 - `structured_output` is either valid against `response_schema` or absent.
 - Sandbox directories use the `minig-run-` prefix and are removed on every return path, including tool errors (`defer Cleanup`).
 - ACP stdout is JSON-RPC only. Progress for humans goes to stderr, and `minig acp` does not use the terminal renderer.
-- `GET /v1/health` does not require `MINIG_API_KEY`.
+- `GET /v1/health` does not require `MINIG_API_KEY` or a Keycloak token.
+- With Keycloak protection (`internal/auth`), every other route needs an access token whose signature matches a key from `KEYCLOAK_CERTIFICATE_URL` (RS/PS/ES 256–512 only, `alg` matching the key, no `crit` headers), with a future `exp`, `nbf` and `iat` not in the future, `iss` equal to `KEYCLOAK_ISSUER`, and the client in `aud` or `azp`; `KEYCLOAK_REQUIRED_ROLE` is looked up in `realm_access` and `resource_access.<client>`. The verified `auth.Principal` is in the request context (`auth.PrincipalFrom`). Only the standard library is used.
 - `.minig/` (history, active task, state, compact context) is written only when `AllowWrite` is true in `local` mode. A read-only run leaves the project untouched.
 - A plan never gains a commit, push, tag, deploy, or pull-request step the request did not ask for, whatever `AGENTS.md` says.
 - A step of a change request is marked met only by a real observation (tool output, exit code, the file content), never by the model's own claim. The end-to-end check forces the build and test commands the request names or implies (`checkCommands`, grounded in the project's Makefile, scripts, and toolchains), and the Verifier builds the changed file types; neither is a file read.
