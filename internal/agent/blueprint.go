@@ -124,6 +124,9 @@ type blueprint struct {
 
 	Rounds   int  `json:"rounds,omitempty"`
 	Approved bool `json:"approved"`
+	// Pending is a plan with problems left that waits for the person to
+	// confirm it.
+	Pending bool `json:"pending,omitempty"`
 }
 
 // parseBlueprint reads the design part of a model reply.
@@ -1061,6 +1064,9 @@ func (bp *blueprint) digest() string {
 func (bp *blueprint) markdown() string {
 	var b strings.Builder
 	state := "not approved; nothing is built from it"
+	if bp.Pending {
+		state = "waiting for your confirmation; reply \"yes\" to build it as it is"
+	}
 	if bp.Approved {
 		state = fmt.Sprintf("approved after %d review round(s)", bp.Rounds)
 	}

@@ -18,6 +18,7 @@ import (
 // the planner a compact summary instead.
 
 const (
+	specNote       = "summarized under API SPEC"
 	apiSpecFile    = "api-spec.json"
 	maxSpecSummary = 16000 // bytes of summary in a design or file prompt
 )
@@ -109,7 +110,7 @@ func pastedSpec(request string) (rest, raw string, spec *specDoc) {
 			var s specDoc
 			if json.Unmarshal(doc, &s) == nil && s.valid() {
 				end := i + int(dec.InputOffset())
-				rest = strings.TrimSpace(request[:i]) + "\n\n[the API spec the user pasted here is summarized under API SPEC]\n\n" + strings.TrimSpace(request[end:])
+				rest = strings.TrimSpace(request[:i]) + "\n\n[the API spec the user pasted here is " + specNote + "]\n\n" + strings.TrimSpace(request[end:])
 				return strings.TrimSpace(rest), string(doc), &s
 			}
 			at = i + int(dec.InputOffset())
@@ -134,9 +135,21 @@ func (e *Engine) liftSpec(ctx context.Context, request string) (string, context.
 			var s specDoc
 			if err == nil && status == 200 && json.Unmarshal([]byte(body), &s) == nil && s.valid() {
 				spec, raw, from = &s, body, "read from "+u
-				rest = request + "\n\n[" + u + " is the API spec of the service to build, summarized under API SPEC. It is not a file to serve.]"
+				rest = request
+				if !strings.Contains(request, specNote) {
+					rest += "\n\n[" + u + " is the API spec of the service to build, " + specNote + ". It is not a file to serve.]"
+				}
 				break
 			}
+		}
+	}
+	if spec == nil && strings.Contains(request, specNote) && e.cfg.WorkspaceRoot != "" {
+		// A request carried over from an earlier run, whose spec was
+		// taken out then.
+		body, err := os.ReadFile(filepath.Join(e.cfg.WorkspaceRoot, ".minig", apiSpecFile))
+		var s specDoc
+		if err == nil && json.Unmarshal(body, &s) == nil && s.valid() {
+			spec, raw, from, rest = &s, string(body), "given with the earlier request", request
 		}
 	}
 	if spec == nil {

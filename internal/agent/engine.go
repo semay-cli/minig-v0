@@ -131,11 +131,22 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 	// Stage 0: is this a continuation, a follow-up of earlier work, or a new
 	// task? The history records it either way.
 	h := e.history()
-	route := e.routeSession(ctx, ledger, h, goal)
+	var route sessionRoute
+	if rec := e.confirmedPlan(h, session, goal); rec != nil {
+		// "yes" to a plan that waited for confirmation builds it.
+		e.emit(Event{Kind: EventPlanReady, Message: "plan confirmed; building it", Stats: ledger.Stats()})
+		route = sessionRoute{kind: "continue", resume: rec}
+	} else {
+		route = e.routeSession(ctx, ledger, h, goal)
+	}
 	if rec := route.clarified(); rec != nil {
 		// The earlier request is still the task. Planned alone, a
 		// correction such as "there is no git here" became a new goal.
 		userGoal = rec.Request + "\n\nAdded by the user afterwards: " + userGoal
+		if apiSpecFrom(ctx) == "" {
+			// The earlier request's spec was taken out in its own run.
+			userGoal, ctx = e.liftSpec(ctx, userGoal)
+		}
 		goal = textutil.CompactWhitespace(userGoal)
 		ctx = context.WithValue(ctx, requestKey{}, userGoal)
 		e.emit(Event{Kind: EventPlanReady, Message: "this adds to the unfinished request: " + clip(rec.goalLine(), 160), Stats: ledger.Stats()})
@@ -251,6 +262,12 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 					taskID = tracker.rec.ID
 				}
 				plan, issues, perr := e.deepPlan(ctx, ledger, a, notes, userGoal, taskID, ev.Summary())
+				if errors.Is(perr, errPlanRejected) && tracker.ok() && confirmable(plan, issues) {
+					// Only problems a person may accept are left: ask.
+					answer := e.askToConfirm(plan, issues)
+					tracker.finish("incomplete", answer, "your confirmation of the plan", fixed)
+					return RunResult{Status: "incomplete", Answer: answer, Stats: ledger.Stats()}, nil
+				}
 				if errors.Is(perr, errPlanRejected) {
 					// No approved plan, no code.
 					answer := "Nothing was written, because no plan was approved. What stopped it, and what is still wrong with the last plan (.minig/" + planDocName + "):\n- " + strings.Join(issues, "\n- ")

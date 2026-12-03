@@ -1008,7 +1008,8 @@ func (o *outage) Chat(ctx context.Context, req llm.ChatRequest) (llm.ChatRespons
 func TestNoApprovedPlanMeansNoCode(t *testing.T) {
 	p := &planner{analysis: toolAnalysis, drafts: []string{brokenPlan()}, files: map[string][]string{}}
 	res, root, _ := runPlanned(t, p, "Build a small Python tool that prints hello")
-	if res.Status != "incomplete" || !strings.Contains(res.Answer, "Nothing was written") || len(res.Tasks) != 0 {
+	// A plan with only problems a person may accept waits for them.
+	if res.Status != "incomplete" || !strings.Contains(res.Answer, "Nothing is written yet") || !strings.Contains(res.Answer, `Reply "yes"`) || len(res.Tasks) != 0 {
 		t.Fatalf("status %s: %s", res.Status, res.Answer)
 	}
 	entries, err := os.ReadDir(root)
