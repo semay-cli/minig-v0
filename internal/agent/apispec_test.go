@@ -117,7 +117,7 @@ func TestSpecAtALocalURLIsReadNotServed(t *testing.T) {
 	e := &Engine{cfg: cfg}
 	request := "build a FastAPI service from the docs at " + srv.URL + "/docs/doc.json"
 	rest, ctx := e.liftSpec(context.Background(), request)
-	if !strings.HasPrefix(rest, request) || !strings.Contains(rest, "It is not a file to serve.") {
+	if !strings.HasPrefix(rest, request) || !strings.Contains(rest, "It is not a file to serve") {
 		t.Fatalf("rest = %q", rest)
 	}
 	if sum := apiSpecFrom(ctx); !strings.Contains(sum, "read from "+srv.URL+"/docs/doc.json") || !strings.Contains(sum, "GET /items") {

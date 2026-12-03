@@ -159,6 +159,26 @@ func (l *Ledger) Stats() Stats {
 	}
 }
 
+// AtLeast raises the limits so that at least tasks more micro-tasks and
+// tokens more tokens remain. It never lowers a limit.
+func (l *Ledger) AtLeast(tasks, tokens int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if need := l.tasksStarted + tasks; need > l.limits.MaxMicroTasks {
+		l.limits.MaxMicroTasks = need
+	}
+	if need := l.promptTokens + l.completionTokens + tokens; need > l.limits.MaxTotalTokens {
+		l.limits.MaxTotalTokens = need
+	}
+}
+
+// MaxMicroTasks is the current micro-task limit.
+func (l *Ledger) MaxMicroTasks() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.limits.MaxMicroTasks
+}
+
 // TaskBudget tracks step and token consumption for a single micro-task.
 type TaskBudget struct {
 	taskID string

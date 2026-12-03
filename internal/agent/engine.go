@@ -191,6 +191,14 @@ func (e *Engine) Run(ctx context.Context, userGoal string) (RunResult, error) {
 				fixed = &FixedPrompt{Goal: plan.Goal, Type: "build", Request: clip(plan.Request, 2000)}
 			}
 			e.emit(Event{Kind: EventPlanReady, Message: "resuming the approved plan in .minig/" + planDocName, Stats: ledger.Stats()})
+			if left := plan.resumeFailed(route.moveOn); len(left) > 0 {
+				verb := "trying again"
+				if route.moveOn {
+					verb = "leaving out, as you said"
+				}
+				e.emit(Event{Kind: EventPlanReady, Message: verb + ": " + strings.Join(left, ", "), Stats: ledger.Stats()})
+				_ = plan.save(e.cfg.WorkspaceRoot)
+			}
 			return e.buildFromPlan(ctx, ledger, plan, fixed, tracker)
 		}
 		if len(tasks) == 0 {

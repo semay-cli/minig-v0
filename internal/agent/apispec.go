@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -132,15 +133,32 @@ func (e *Engine) liftSpec(ctx context.Context, request string) (string, context.
 	if spec == nil && specWords.MatchString(request) {
 		for _, u := range localURLs(request) {
 			status, _, body, err := fetchLocal(ctx, u)
-			var s specDoc
-			if err == nil && status == 200 && json.Unmarshal([]byte(body), &s) == nil && s.valid() {
-				spec, raw, from = &s, body, "read from "+u
-				rest = request
-				if !strings.Contains(request, specNote) {
-					rest += "\n\n[" + u + " is the API spec of the service to build, " + specNote + ". It is not a file to serve.]"
-				}
-				break
+			if err != nil || status != 200 {
+				continue
 			}
+			doc, at := readSpec(body), u
+			for _, link := range specLinks(u, body) {
+				// A docs page (Swagger UI, ReDoc) names the spec it shows.
+				if doc != nil {
+					break
+				}
+				if st, _, linked, err := fetchLocal(ctx, link); err == nil && st == 200 {
+					doc, at, body = readSpec(linked), link, linked
+				}
+			}
+			if doc == nil {
+				continue
+			}
+			spec, raw, from = doc, body, "read from "+at
+			rest = request
+			if !strings.Contains(request, specNote) {
+				what := u + " is the API spec"
+				if at != u {
+					what = u + " is the documentation page of the API spec at " + at + ", which is the spec"
+				}
+				rest += "\n\n[" + what + " of the service to build, " + specNote + ". It is not a file to serve, and that address belongs to a running program; the new service runs on a free port.]"
+			}
+			break
 		}
 	}
 	if spec == nil && strings.Contains(request, specNote) && e.cfg.WorkspaceRoot != "" {
@@ -167,6 +185,42 @@ func (e *Engine) liftSpec(ctx context.Context, request string) (string, context.
 	summary := spec.summary(from, maxSpecSummary)
 	e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("API spec %s: %q, %d path(s), %d schema(s); the planner gets a summary", from, spec.Info.Title, len(spec.Paths), len(spec.schemas()))})
 	return rest, context.WithValue(ctx, apiSpecKey{}, summary)
+}
+
+// readSpec is the spec in a body, or nil.
+func readSpec(body string) *specDoc {
+	var s specDoc
+	if json.Unmarshal([]byte(body), &s) != nil || !s.valid() {
+		return nil
+	}
+	return &s
+}
+
+// specLink finds the spec a docs page loads: Swagger UI's url: "...", and
+// ReDoc's spec-url="..." or specUrl.
+var specLink = regexp.MustCompile(`(?:\burl\s*:|\bspec-?[uU]rl\s*[:=])\s*["']([^"'\s]+)["']`)
+
+// specLinks are the addresses a docs page names for its spec, resolved
+// against the page. Only local ones are fetched (fetchLocal).
+func specLinks(page, body string) []string {
+	if !strings.Contains(strings.ToLower(body[:min(len(body), 2000)]), "<html") && !strings.Contains(strings.ToLower(body[:min(len(body), 200)]), "<!doctype") {
+		return nil
+	}
+	base, err := url.Parse(page)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, m := range specLink.FindAllStringSubmatch(body, 4) {
+		ref, err := url.Parse(m[1])
+		if err != nil {
+			continue
+		}
+		if link := base.ResolveReference(ref).String(); link != page && !contains(out, link) {
+			out = append(out, link)
+		}
+	}
+	return out
 }
 
 func (s *specDoc) schemas() map[string]specSchema {

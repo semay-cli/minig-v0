@@ -287,7 +287,19 @@ type sessionRoute struct {
 	resume  *TaskRecord
 	related []*TaskRecord
 	compact string
+	// moveOn leaves the plan's failed steps out instead of trying them
+	// again: the person said to move on or skip.
+	moveOn bool
 }
+
+// moveOnPrompt asks to leave a failed step and go on with the rest of the
+// plan, in a person's words: "move on", "skip it", "the next step without
+// psql". It only counts while an approved plan is unfinished.
+var moveOnPrompt = regexp.MustCompile(`(?i)\b(?:move on|moving on|skip(?:ping|ped)?|next (?:step|stage|one|part|task|file|command)s?|other (?:task|step|stage|part)s?|go on|leave (?:it|that|those|them|out)|ignore (?:it|that|those|them|the)|without (?:it|that|those|them|the))\b`)
+
+// resumeWords asks to carry on anywhere in a short message, such as "meant
+// continue with the plan", not only at its start.
+var resumeWords = regexp.MustCompile(`(?i)\b(?:continue|resume|keep going|carry on|proceed)\b`)
 
 // continuePrompt is a request to carry on with the current task, not a new one.
 var continuePrompt = regexp.MustCompile(`(?i)^\s*(?:please\s+)?(?:continue|keep going|next|go on|go ahead|resume|carry on|proceed)\b`)
@@ -307,11 +319,20 @@ func (e *Engine) routeSession(ctx context.Context, ledger *budget.Ledger, h *tas
 	session, _ := ctx.Value(sessionKey{}).(string)
 	if continuePrompt.MatchString(prompt) && len(prompt) <= 240 {
 		if rec := lastUnfinished(h, session); rec != nil {
-			return sessionRoute{kind: "continue", resume: rec, compact: compactContext([]*TaskRecord{rec}, "")}
+			return sessionRoute{kind: "continue", resume: rec, compact: compactContext([]*TaskRecord{rec}, ""), moveOn: moveOnPrompt.MatchString(prompt)}
 		}
 		// Nothing left to resume: the last task is the context to build on.
 		last := &h.Tasks[len(h.Tasks)-1]
 		return sessionRoute{kind: "related", related: []*TaskRecord{last}, compact: e.relatedCompact(h, []*TaskRecord{last})}
+	}
+	if len(prompt) <= 240 && (moveOnPrompt.MatchString(prompt) || resumeWords.MatchString(prompt)) {
+		// A short message about going on, while an approved plan is not
+		// built to the end, is about that plan, not a new task.
+		if rec := lastUnfinished(h, session); rec != nil {
+			if plan, ok := loadBlueprint(e.cfg.WorkspaceRoot, rec.ID); ok && plan.Approved {
+				return sessionRoute{kind: "continue", resume: rec, compact: compactContext([]*TaskRecord{rec}, ""), moveOn: moveOnPrompt.MatchString(prompt)}
+			}
+		}
 	}
 	recent := recentTasks(h, recentTaskWindow)
 	if rel := fileOverlap(prompt, recent); len(rel) > 0 {

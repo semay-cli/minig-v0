@@ -88,6 +88,11 @@ func (e *Engine) buildFromPlan(ctx context.Context, ledger *budget.Ledger, bp *b
 	}
 	defer unlock()
 	b := &planBuild{e: e, ledger: ledger, bp: bp, root: e.cfg.WorkspaceRoot, tracker: tracker, fixed: fixed, attempts: map[string]int{}, tried: map[string]bool{}, fileProblem: map[string]string{}}
+	// An approved plan is built to the end in one run. Every loop below has
+	// its own bound, so the run's budget is sized from the plan instead of
+	// the general per-run default that planning has partly used.
+	steps := bp.buildSteps()
+	ledger.AtLeast(steps, steps*(e.cfg.TaskContextTokens+maxFileTokens))
 	b.sync()
 	if err := b.buildUnits(ctx); err != nil {
 		return b.abort(err)
@@ -96,6 +101,15 @@ func (e *Engine) buildFromPlan(ctx context.Context, ledger *budget.Ledger, bp *b
 		return b.abort(err)
 	}
 	return b.finish(), nil
+}
+
+// buildSteps bounds the steps building the plan can take: every try of every
+// file and command, the repairs, the server starts and the checks.
+func (bp *blueprint) buildSteps() int {
+	files := len(bp.Files) * (maxFileAttempts + retryFileAttempts)
+	setup := len(bp.Setup) * (2 + maxCommandRepairs*(1+2*maxRepairFiles))
+	repairs := (maxBuildRepairs + 1) * (3 + 2*maxRepairFiles + len(bp.Checks))
+	return files + setup + repairs + 10
 }
 
 // abort reports a spent budget as an unfinished build, which "continue" picks
@@ -111,7 +125,7 @@ func (b *planBuild) abort(err error) (RunResult, error) {
 
 func (b *planBuild) budgetLeft(steps int) bool {
 	st := b.ledger.Stats()
-	return st.TasksStarted+steps <= b.e.cfg.MaxMicroTasks && st.RemainingTokens > 8000
+	return st.TasksStarted+steps <= b.ledger.MaxMicroTasks() && st.RemainingTokens > 8000
 }
 
 func (b *planBuild) save() {
@@ -134,10 +148,10 @@ func (b *planBuild) sync() {
 func (b *planBuild) unitTask(u unit) (MicroTask, bool) {
 	if u.file >= 0 {
 		f := b.bp.Files[u.file]
-		return MicroTask{ID: "file:" + f.Path, Goal: "Write " + f.Path, DoneWhen: "the file is written and parses", Tools: []string{"write_file"}}, f.Status == "done"
+		return MicroTask{ID: "file:" + f.Path, Goal: "Write " + f.Path, DoneWhen: "the file is written and parses", Tools: []string{"write_file"}}, f.Status == "done" || f.Status == statusSkipped
 	}
 	c := b.bp.Setup[u.command]
-	return MicroTask{ID: fmt.Sprintf("setup%d", u.command+1), Goal: firstNonEmpty(c.Purpose, c.Command), DoneWhen: "the command exits 0", Tools: []string{"workspace_terminal"}}, c.Status == "done"
+	return MicroTask{ID: fmt.Sprintf("setup%d", u.command+1), Goal: firstNonEmpty(c.Purpose, c.Command), DoneWhen: "the command exits 0", Tools: []string{"workspace_terminal"}}, c.Status == "done" || c.Status == statusSkipped
 }
 
 // buildUnits writes the files and runs the setup in plan order. Steps that
@@ -147,7 +161,7 @@ func (b *planBuild) buildUnits(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if _, done := b.unitTask(u); done && !(u.file >= 0 && !fileExists(b.root, b.bp.Files[u.file].Path)) {
+		if _, done := b.unitTask(u); done && !(u.file >= 0 && b.bp.Files[u.file].Status == "done" && !fileExists(b.root, b.bp.Files[u.file].Path)) {
 			continue
 		}
 		if !b.budgetLeft(1) {
@@ -167,8 +181,9 @@ func (b *planBuild) buildUnits(ctx context.Context) error {
 		}
 	}
 	// A file that failed does not stop the others. Once they are written,
-	// it gets another try with everything it uses in place; only then does
-	// the run stop on it.
+	// it gets another try with everything it uses in place; if it still
+	// fails, it is set aside and the build goes on to the checks, whose
+	// repairs see the whole program.
 	for i := range b.bp.Files {
 		f := &b.bp.Files[i]
 		if f.Status != "failed" {
@@ -180,8 +195,12 @@ func (b *planBuild) buildUnits(ctx context.Context) error {
 			}
 			b.save()
 		}
-		if f.Status == "failed" && b.blocked == "" {
-			b.blocked = fmt.Sprintf("%s could not be written: %s", f.Path, clip(firstNonEmpty(b.fileProblem[f.Path], "the budget is used up"), 300))
+		if f.Status == "failed" && b.budgetLeft(1) {
+			f.Status, f.Skipped = statusSkipped, clip(firstNonEmpty(b.fileProblem[f.Path], "it could not be written"), 300)
+			b.e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("%s skipped, moving on: %s", f.Path, clip(f.Skipped, 160)), Stats: b.ledger.Stats()})
+			b.save()
+		} else if f.Status == "failed" && b.blocked == "" {
+			b.blocked = "this run's step or token budget is used up"
 		}
 	}
 	return nil
@@ -227,6 +246,11 @@ func (b *planBuild) buildCommand(ctx context.Context, i int) error {
 			return nil
 		}
 		c.Status = "failed"
+		if strings.HasPrefix(res.Output, "not run: ") {
+			// A refused command is not repaired into another form of itself.
+			b.setAside(c, failureLine(res))
+			return nil
+		}
 		if !timedOut && strings.Contains(res.Output, "timed out") && b.budgetLeft(1) {
 			// A slow download is not a defect: what it fetched is kept, so
 			// the same command gets one more try before any repair.
@@ -235,7 +259,7 @@ func (b *planBuild) buildCommand(ctx context.Context, i int) error {
 			continue
 		}
 		if round == maxCommandRepairs || !b.budgetLeft(3) {
-			b.blocked = fmt.Sprintf("setup command %q fails: %s", clip(c.Command, 120), failureLine(res))
+			b.setAside(c, failureLine(res))
 			return nil
 		}
 		report := fmt.Sprintf("Setup command %d failed: %s\n%s", i+1, c.Command, b.e.failureReport(ctx, res))
@@ -243,7 +267,7 @@ func (b *planBuild) buildCommand(ctx context.Context, i int) error {
 		fix, ok := b.planRepair(ctx, report)
 		b.failedSetup = ""
 		if !ok {
-			b.blocked = fmt.Sprintf("setup command %q fails: %s", clip(c.Command, 120), failureLine(res))
+			b.setAside(c, failureLine(res))
 			return nil
 		}
 		if fix.Replace != "" {
@@ -253,6 +277,14 @@ func (b *planBuild) buildCommand(ctx context.Context, i int) error {
 			return err
 		}
 	}
+}
+
+// setAside skips a setup command that cannot be made to work, so the rest of
+// the plan is still built; the answer names it.
+func (b *planBuild) setAside(c *planCommand, why string) {
+	c.Status = statusSkipped
+	c.Skipped = clip(why, 300)
+	b.e.emit(Event{Kind: EventPlanReady, Message: fmt.Sprintf("setup command %q skipped, moving on: %s", clip(c.Command, 120), c.Skipped), Stats: b.ledger.Stats()})
 }
 
 // command runs one shell command as a step with a real exit code.
@@ -1133,15 +1165,25 @@ func (b *planBuild) finish() RunResult {
 		open = append(open, b.blocked)
 	}
 	written, setupDone := 0, 0
+	var skipped []string
 	for _, f := range b.bp.Files {
 		if f.Status == "done" {
 			written++
+		}
+		if f.Status == statusSkipped {
+			skipped = append(skipped, fmt.Sprintf("%s (%s)", f.Path, clip(firstNonEmpty(f.Skipped, "skipped"), 200)))
 		}
 	}
 	for _, c := range b.bp.Setup {
 		if c.Status == "done" {
 			setupDone++
 		}
+		if c.Status == statusSkipped {
+			skipped = append(skipped, fmt.Sprintf("setup command `%s` (%s)", clip(c.Command, 120), clip(firstNonEmpty(c.Skipped, "skipped"), 200)))
+		}
+	}
+	if len(skipped) > 0 {
+		open = append(open, fmt.Sprintf("%d step(s) were skipped", len(skipped)))
 	}
 	met := 0
 	var checks strings.Builder
@@ -1171,8 +1213,11 @@ func (b *planBuild) finish() RunResult {
 		fmt.Fprintf(&out, "\nThe program was stopped after the checks. Start it with:\n%s\n", b.bp.Run.Command)
 	}
 	out.WriteString(b.settingsNote())
+	if len(skipped) > 0 {
+		fmt.Fprintf(&out, "\nSkipped, so the rest could be built:\n- %s\n", strings.Join(skipped, "\n- "))
+	}
 	if !done {
-		out.WriteString("\nSay continue to pick up from here.\n")
+		out.WriteString("\nSay continue to try the unfinished and failed steps again, or move on to leave the failed ones out.\n")
 	}
 	v := &checkpoint.Verification{Check: fmt.Sprintf("%d planned checks", len(b.bp.Checks)), Tool: "plan checks", Confirmed: done, Evidence: textutil.TruncateBytes(strings.TrimSpace(checks.String()), 600)}
 	b.e.saveCheckpoint(b.bp.Goal, b.results, !done, v)

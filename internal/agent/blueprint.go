@@ -76,11 +76,17 @@ type researchNote struct {
 	Error   string   `json:"error,omitempty"`
 }
 
+// statusSkipped is a file or setup command the build set aside, because it
+// could not be made to work or the person said to move on. The rest of the
+// plan is built without it.
+const statusSkipped = "skipped"
+
 type planFile struct {
 	Path    string   `json:"path"`
 	Purpose string   `json:"purpose"`
 	Deps    textList `json:"deps,omitempty"`
 	Status  string   `json:"status,omitempty"`
+	Skipped string   `json:"skipped,omitempty"` // why it was set aside
 }
 
 type planCommand struct {
@@ -88,6 +94,7 @@ type planCommand struct {
 	Purpose string   `json:"purpose,omitempty"`
 	Needs   textList `json:"needs,omitempty"`
 	Status  string   `json:"status,omitempty"`
+	Skipped string   `json:"skipped,omitempty"` // why it was set aside
 }
 
 type planRun struct {
@@ -680,6 +687,9 @@ func (bp *blueprint) findProblems(root string) (design, checks []string) {
 		if !isLoopbackURL(bp.Run.URL) {
 			add("run.url must be a local http URL, got %q", bp.Run.URL)
 		}
+		if port := urlPort(bp.Run.URL); port != "" && strings.Contains(bp.Facts, "port "+port+" is IN USE") {
+			add("run.url uses port %s, where another program already runs and must not be stopped; that address is not this project's. Run the new service on a free port: %s", port, bp.Run.URL)
+		}
 	}
 
 	// Every requirement needs a check that observes it. From here on, every
@@ -1151,6 +1161,33 @@ func (bp *blueprint) save(root string) error {
 }
 
 // loadBlueprint returns the approved project plan saved for a task.
+// resumeFailed prepares a resumed build. Steps that failed or were set aside
+// are tried again, or, when the person said to move on, left out. It returns
+// the steps it changed.
+func (bp *blueprint) resumeFailed(moveOn bool) []string {
+	var changed []string
+	mark := func(status, skipped *string, name string) {
+		switch {
+		case *status != "failed" && *status != statusSkipped:
+			return
+		case moveOn && *status == statusSkipped:
+			return
+		case moveOn:
+			*status, *skipped = statusSkipped, "you said to move on"
+		default:
+			*status, *skipped = "", ""
+		}
+		changed = append(changed, name)
+	}
+	for i := range bp.Files {
+		mark(&bp.Files[i].Status, &bp.Files[i].Skipped, bp.Files[i].Path)
+	}
+	for i := range bp.Setup {
+		mark(&bp.Setup[i].Status, &bp.Setup[i].Skipped, "setup `"+clip(bp.Setup[i].Command, 80)+"`")
+	}
+	return changed
+}
+
 func loadBlueprint(root, taskID string) (*blueprint, bool) {
 	raw, err := os.ReadFile(filepath.Join(root, ".minig", blueprintName))
 	if err != nil {

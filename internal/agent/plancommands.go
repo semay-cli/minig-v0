@@ -33,6 +33,10 @@ var (
 	// their content is checked.
 	fileWriter = regexp.MustCompile(`(?i)(?:^|[\s;&|])(?:tee|cp|mv|ln|dd|install|truncate|patch|rsync|curl|wget|git)\s|\b(?:sed|perl)\s+(?:-\w+\s+)*-\w*i|\bopen\s*\([^)]*,\s*(?:mode\s*=\s*)?["'][^"']*[wax+]|\.write(?:_text|_bytes|FileSync|File)?\s*\(|<<`)
 	nullRedir  = regexp.MustCompile(`\d?>&\d|&?\d?>{1,2}\s*/dev/null`)
+	// changesDatabase runs a database client or a migration. The database
+	// the project uses is used as it is: a build never creates, alters or
+	// grants anything in it.
+	changesDatabase = regexp.MustCompile(`(?i)(?:^|[\s;&|/])(?:psql|pg_restore|createdb|dropdb|createuser|dropuser|mysql|mysqladmin|mariadb|sqlite3|mongosh?|redis-cli|sqlcmd)(?:\s|$)|\balembic\s+(?:upgrade|downgrade|stamp)\b|\b(?:flask|manage\.py|django-admin)\s+(?:db\s+)?(?:upgrade|migrate|flush)\b|\b(?:CREATE|DROP|ALTER|TRUNCATE)\s+(?:DATABASE|SCHEMA|TABLE|USER|ROLE|INDEX|EXTENSION)\b|\bGRANT\s+\w+|\bREVOKE\s+\w+`)
 )
 
 // withoutQuotes blanks quoted text, so a ">" in a string is not a redirect.
@@ -70,6 +74,9 @@ func commandProblem(cmd string) string {
 	}
 	if onlyKnownSteps(cmd) {
 		return ""
+	}
+	if changesDatabase.MatchString(cmd) {
+		return "it runs a database client or a migration; the build uses the database as it is and never changes it"
 	}
 	if anyInstaller.MatchString(cmd) {
 		return "packages are only installed from the dependency file, by a command that does nothing else (python3 -m venv .venv && .venv/bin/pip install -r requirements.txt, or npm install)"
