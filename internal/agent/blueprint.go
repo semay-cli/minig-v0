@@ -127,6 +127,9 @@ type blueprint struct {
 	// Pending is a plan with problems left that waits for the person to
 	// confirm it.
 	Pending bool `json:"pending,omitempty"`
+	// Settings are environment variables the code reads when it loads, as
+	// found by importing it. Their values are the person's to give.
+	Settings textList `json:"settings,omitempty"`
 }
 
 // parseBlueprint reads the design part of a model reply.

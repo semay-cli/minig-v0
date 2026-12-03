@@ -7,6 +7,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -143,6 +144,70 @@ func (b *planBuild) importable() string {
 	return textutil.TruncateBytes("Installed packages, the only third-party ones this code can import: "+strings.Join(names, ", "), 1500) + ". Nothing else can be installed, even when an error message or REFERENCE suggests it.\n"
 }
 
+var (
+	environKey    = regexp.MustCompile(`(?m)^KeyError: '([A-Za-z_][A-Za-z0-9_]*)'\s*$`)
+	settingMissed = regexp.MustCompile(`(?m)^([A-Za-z_][A-Za-z0-9_]*)\n\s+Field required\b`)
+	addressName   = regexp.MustCompile(`URL|URI|DSN|ENDPOINT`)
+	databaseName  = regexp.MustCompile(`DATABASE|^DB|_DB|POSTGRES|PG|SQL`)
+)
+
+// missingSettings are the environment variables whose absence is why an
+// import failed: os.environ["X"] raised KeyError, or a pydantic settings
+// class has required fields. Nothing else counts.
+func missingSettings(out string) []string {
+	var names []string
+	if m := environKey.FindStringSubmatch(out); m != nil && strings.Contains(out, "environ[") {
+		names = append(names, m[1])
+	}
+	if strings.Contains(out, "validation error") && strings.Contains(out, "Settings") {
+		for _, m := range settingMissed.FindAllStringSubmatch(out, -1) {
+			names = append(names, strings.ToUpper(m[1]))
+		}
+	}
+	return names
+}
+
+// checkValue stands in for a setting while a module is imported, so that the
+// import shows whether the code is right. It is only in the check's own
+// environment, never in a file, and it connects nowhere (port 9 is discard).
+func checkValue(name string) string {
+	upper := strings.ToUpper(name)
+	switch {
+	case addressName.MatchString(upper) && databaseName.MatchString(upper):
+		return "postgresql://load-check@127.0.0.1:9/load_check"
+	case addressName.MatchString(upper):
+		return "http://127.0.0.1:9/"
+	}
+	return "1"
+}
+
+// importModule imports one module from the project's environment. When the
+// only thing missing is a setting the code reads from the environment, it is
+// imported again with a stand-in value, and the setting is recorded in the
+// plan: the code is not wrong, the person gives the value when it runs.
+func (b *planBuild) importModule(ctx context.Context, python, module string) (string, error) {
+	var env []string
+	for round := 0; ; round++ {
+		out, err := runQuietEnv(ctx, b.root, env, python, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module)
+		if err == nil || ctx.Err() != nil || round == 12 {
+			return out, err
+		}
+		added := false
+		for _, name := range missingSettings(out) {
+			if !slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, name+"=") }) {
+				env = append(env, name+"="+checkValue(name))
+				if !contains(b.bp.Settings, name) {
+					b.bp.Settings = append(b.bp.Settings, name)
+				}
+				added = true
+			}
+		}
+		if !added {
+			return out, err
+		}
+	}
+}
+
 // loadModules imports every planned module on its own, so broken code is
 // found even in a module that nothing uses. It returns a failure report.
 func (b *planBuild) loadModules(ctx context.Context) string {
@@ -158,7 +223,7 @@ func (b *planBuild) loadModules(ctx context.Context) string {
 			continue
 		}
 		module := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSuffix(f.Path, ".py"), "/", "."), ".__init__")
-		out, err := runQuiet(ctx, b.root, python, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module)
+		out, err := b.importModule(ctx, python, module)
 		if err == nil || ctx.Err() != nil {
 			continue
 		}
@@ -184,7 +249,7 @@ func (b *planBuild) loadFailure(ctx context.Context, f planFile) string {
 		}
 	}
 	module := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSuffix(f.Path, ".py"), "/", "."), ".__init__")
-	out, err := runQuiet(ctx, b.root, python, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", module)
+	out, err := b.importModule(ctx, python, module)
 	if err == nil || ctx.Err() != nil || strings.Contains(out, "ModuleNotFoundError") {
 		return ""
 	}

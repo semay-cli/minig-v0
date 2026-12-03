@@ -28,6 +28,7 @@ import (
 const (
 	maxFileTokens       = 4096
 	maxFileAttempts     = 5
+	retryFileAttempts   = 2
 	maxBuildRepairs     = 6
 	maxCommandRepairs   = 2
 	maxRepairFiles      = 3
@@ -77,6 +78,7 @@ type planBuild struct {
 	failedSetup string
 	blocked     string // why nothing more can be done in this run
 	attempts    map[string]int
+	fileProblem map[string]string // the last problem of a file that failed
 }
 
 func (e *Engine) buildFromPlan(ctx context.Context, ledger *budget.Ledger, bp *blueprint, fixed *FixedPrompt, tracker *taskTracker) (RunResult, error) {
@@ -85,7 +87,7 @@ func (e *Engine) buildFromPlan(ctx context.Context, ledger *budget.Ledger, bp *b
 		return RunResult{Status: "incomplete", Answer: err.Error()}, nil
 	}
 	defer unlock()
-	b := &planBuild{e: e, ledger: ledger, bp: bp, root: e.cfg.WorkspaceRoot, tracker: tracker, fixed: fixed, attempts: map[string]int{}, tried: map[string]bool{}}
+	b := &planBuild{e: e, ledger: ledger, bp: bp, root: e.cfg.WorkspaceRoot, tracker: tracker, fixed: fixed, attempts: map[string]int{}, tried: map[string]bool{}, fileProblem: map[string]string{}}
 	b.sync()
 	if err := b.buildUnits(ctx); err != nil {
 		return b.abort(err)
@@ -153,7 +155,7 @@ func (b *planBuild) buildUnits(ctx context.Context) error {
 			return nil
 		}
 		if u.file >= 0 {
-			if err := b.buildFile(ctx, u.file); err != nil {
+			if err := b.buildFile(ctx, u.file, maxFileAttempts); err != nil {
 				return err
 			}
 		} else if err := b.buildCommand(ctx, u.command); err != nil {
@@ -164,14 +166,32 @@ func (b *planBuild) buildUnits(ctx context.Context) error {
 			return nil
 		}
 	}
+	// A file that failed does not stop the others. Once they are written,
+	// it gets another try with everything it uses in place; only then does
+	// the run stop on it.
+	for i := range b.bp.Files {
+		f := &b.bp.Files[i]
+		if f.Status != "failed" {
+			continue
+		}
+		if b.budgetLeft(1) {
+			if err := b.buildFile(ctx, i, retryFileAttempts); err != nil {
+				return err
+			}
+			b.save()
+		}
+		if f.Status == "failed" && b.blocked == "" {
+			b.blocked = fmt.Sprintf("%s could not be written: %s", f.Path, clip(firstNonEmpty(b.fileProblem[f.Path], "the budget is used up"), 300))
+		}
+	}
 	return nil
 }
 
-func (b *planBuild) buildFile(ctx context.Context, i int) error {
+func (b *planBuild) buildFile(ctx context.Context, i, attempts int) error {
 	f := &b.bp.Files[i]
-	problem := ""
+	problem := b.fileProblem[f.Path]
 	var seen []string
-	for attempt := 0; attempt < maxFileAttempts && b.budgetLeft(1); attempt++ {
+	for attempt := 0; attempt < attempts && b.budgetLeft(1); attempt++ {
 		res, err := b.writeFile(ctx, *f, withEarlierProblems(problem, seen))
 		if err != nil {
 			return err
@@ -187,7 +207,10 @@ func (b *planBuild) buildFile(ctx context.Context, i int) error {
 		problem = res.Output
 	}
 	f.Status = "failed"
-	b.blocked = fmt.Sprintf("%s could not be written: %s", f.Path, clip(firstNonEmpty(problem, "the budget is used up"), 300))
+	if b.fileProblem == nil {
+		b.fileProblem = map[string]string{}
+	}
+	b.fileProblem[f.Path] = problem
 	return nil
 }
 
@@ -1094,6 +1117,15 @@ func (b *planBuild) applyRepair(ctx context.Context, fix planRepair) error {
 
 // finish reports only what was observed. The run is complete when every
 // step is done and every check is met.
+// settingsNote names the environment variables the code needs when it loads.
+// minig does not make up their values.
+func (b *planBuild) settingsNote() string {
+	if len(b.bp.Settings) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\nThe code reads these settings from the environment when it loads: %s. Their values are yours to give; set them before starting it.\n", strings.Join(b.bp.Settings, ", "))
+}
+
 func (b *planBuild) finish() RunResult {
 	b.save()
 	var open []string
@@ -1138,6 +1170,7 @@ func (b *planBuild) finish() RunResult {
 	if b.bp.Run.Command != "" {
 		fmt.Fprintf(&out, "\nThe program was stopped after the checks. Start it with:\n%s\n", b.bp.Run.Command)
 	}
+	out.WriteString(b.settingsNote())
 	if !done {
 		out.WriteString("\nSay continue to pick up from here.\n")
 	}

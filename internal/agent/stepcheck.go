@@ -855,6 +855,11 @@ func (e *Engine) editGuard(ctx context.Context, res TaskResult) string {
 }
 
 func runQuiet(ctx context.Context, dir, name string, args ...string) (string, error) {
+	return runQuietEnv(ctx, dir, nil, name, args...)
+}
+
+// runQuietEnv is runQuiet with extra environment variables (NAME=value).
+func runQuietEnv(ctx context.Context, dir string, env []string, name string, args ...string) (string, error) {
 	if _, err := exec.LookPath(name); err != nil {
 		return "", nil
 	}
@@ -862,6 +867,9 @@ func runQuiet(ctx context.Context, dir, name string, args ...string) (string, er
 	defer cancel()
 	cmd := exec.CommandContext(cctx, name, args...)
 	cmd.Dir = dir
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
