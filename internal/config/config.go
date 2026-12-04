@@ -15,14 +15,18 @@ import (
 
 // Config holds bounded runtime settings for a micro-task agent run.
 type Config struct {
-	LlamaURL            string        `json:"llama_url"`
-	LlamaAPIKey         string        `json:"llama_api_key"`
-	Model               string        `json:"model"`
-	WorkspaceRoot       string        `json:"workspace_root"`
-	WorkspaceMode       string        `json:"workspace_mode"` // "none" | "ephemeral" | "local"
-	ServerHost          string        `json:"server_host"`
-	ServerPort          int           `json:"server_port"`
-	APIKey              string        `json:"api_key"`
+	LlamaURL      string `json:"llama_url"`
+	LlamaAPIKey   string `json:"llama_api_key"`
+	Model         string `json:"model"`
+	WorkspaceRoot string `json:"workspace_root"`
+	WorkspaceMode string `json:"workspace_mode"` // "none" | "ephemeral" | "local"
+	ServerHost    string `json:"server_host"`
+	ServerPort    int    `json:"server_port"`
+	APIKey        string `json:"api_key"`
+	// CORSOrigins are the browser origins (scheme://host[:port]) allowed to
+	// call the HTTP API directly, such as a Next.js app on
+	// http://localhost:3000. Empty means no cross-origin access.
+	CORSOrigins         []string      `json:"cors_origins"`
 	MCPServers          []string      `json:"mcp_servers"`
 	MaxMicroTasks       int           `json:"max_micro_tasks"`
 	MaxStepsPerTask     int           `json:"max_steps_per_task"`
@@ -132,6 +136,15 @@ func LoadFromEnv() (Config, error) {
 
 	if v := strings.TrimSpace(os.Getenv("MINIG_API_KEY")); v != "" {
 		cfg.APIKey = v
+	}
+
+	if v, ok := os.LookupEnv("MINIG_CORS_ORIGINS"); ok {
+		cfg.CORSOrigins = nil
+		for _, o := range strings.Split(v, ",") {
+			if o = strings.TrimSpace(o); o != "" {
+				cfg.CORSOrigins = append(cfg.CORSOrigins, o)
+			}
+		}
 	}
 
 	if err := loadKeycloak(&cfg.Keycloak); err != nil {
@@ -258,7 +271,28 @@ func (c *Config) Validate() error {
 	if c.MaxRetries < 0 || c.MaxRetries > 5 {
 		return fmt.Errorf("max retries must be between 0 and 5, got %d", c.MaxRetries)
 	}
+	for i, o := range c.CORSOrigins {
+		origin, err := normalizeOrigin(o)
+		if err != nil {
+			return err
+		}
+		c.CORSOrigins[i] = origin
+	}
 	return nil
+}
+
+// normalizeOrigin checks a CORS origin: "*" or scheme://host[:port] with
+// nothing after it, as browsers send it in the Origin header.
+func normalizeOrigin(raw string) (string, error) {
+	raw = strings.TrimRight(strings.TrimSpace(raw), "/")
+	if raw == "*" {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("CORS origin %q must be * or scheme://host[:port], such as http://localhost:3000", raw)
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
 }
 
 func validateLlamaURL(raw string, allowRemote bool) (string, error) {

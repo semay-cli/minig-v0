@@ -100,6 +100,7 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_ALLOW_WRITE` | `--write` | Allow file edits and `workspace_terminal` |
 | `MINIG_ALLOW_REMOTE_LLM` | `--allow-remote` | Allow a non-loopback model URL |
 | `MINIG_API_KEY` | | Bearer token callers must send to `minig serve` |
+| `MINIG_CORS_ORIGINS` | | Comma-separated browser origins (`scheme://host[:port]`) allowed to call `minig serve` directly; empty allows none |
 | `KEYCLOAK_CERTIFICATE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` | | Require Keycloak OAuth2 access tokens on `minig serve` (see Keycloak / OAuth2 bearer-token protection) |
 | `KEYCLOAK_ENABLED`, `KEYCLOAK_REQUIRED_ROLE`, `KEYCLOAK_JWKS_REFRESH_INTERVAL`, `KEYCLOAK_ALLOW_INSECURE_HTTP` | auto, none, `15m`, `false` | Turn protection off or on, require a role, set the key refresh interval, allow an `http://` certificate URL |
 | `MINIG_SERVER_HOST` | `--host` | Bind address for the HTTP API |

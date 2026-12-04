@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,5 +117,23 @@ func TestKeycloakSettingsUseDBIntrospectNames(t *testing.T) {
 	}
 	if (KeycloakConfig{Enabled: true, Issuer: "x"}).Check() == nil {
 		t.Fatal("missing settings are an error when enabled")
+	}
+}
+
+func TestCORSOriginsAreChecked(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MINIG_CORS_ORIGINS", " http://localhost:3000/ , https://App.Example.com ")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(cfg.CORSOrigins, ",") != "http://localhost:3000,https://app.example.com" {
+		t.Fatalf("origins %q", cfg.CORSOrigins)
+	}
+	for _, bad := range []string{"localhost:3000", "http://localhost:3000/app", "ftp://x.test"} {
+		t.Setenv("MINIG_CORS_ORIGINS", bad)
+		if _, err := LoadFromEnv(); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
 	}
 }

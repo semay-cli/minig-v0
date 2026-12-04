@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ type Server struct {
 	tools    *tool.Registry
 	mux      *http.ServeMux
 	verifier tokenVerifier
+
+	sessMu   sync.Mutex
+	sessions map[string]*httpSession
 }
 
 // NewServer constructs an HTTP Server configured with the agent runtime components.
@@ -42,6 +46,7 @@ func NewServer(cfg config.Config, provider llm.Provider, tools *tool.Registry) (
 		provider: provider,
 		tools:    tools,
 		mux:      http.NewServeMux(),
+		sessions: make(map[string]*httpSession),
 	}
 	s.registerRoutes()
 	return s, nil
@@ -56,9 +61,9 @@ func (s *Server) RequireTokens(v tokenVerifier) {
 // Handler returns the underlying http.Handler wrapped with authentication middleware.
 func (s *Server) Handler() http.Handler {
 	if s.verifier == nil {
-		return authMiddleware(s.cfg.APIKey, nil, s.mux)
+		return corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, nil, s.mux))
 	}
-	return authMiddleware(s.cfg.APIKey, s.verifier, s.mux)
+	return corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, s.verifier, s.mux))
 }
 
 func (s *Server) registerRoutes() {
@@ -117,8 +122,15 @@ func (s *Server) handleTools(w http.ResponseWriter, r *http.Request) {
 
 // RunRequest defines the JSON body for agent execution endpoints.
 type RunRequest struct {
-	Goal              string          `json:"goal,omitempty"`
-	Prompt            string          `json:"prompt,omitempty"` // alias for goal
+	Goal   string `json:"goal,omitempty"`
+	Prompt string `json:"prompt,omitempty"` // alias for goal
+	// SessionID links the messages of one conversation (plan, "yes",
+	// "continue"), like a Zed thread. Empty starts a new session; the
+	// response carries its id.
+	SessionID string `json:"session_id,omitempty"`
+	// Workspace is the project folder, absolute or relative to the server's
+	// workspace, and must lie inside it (workspace_mode local only).
+	Workspace         string          `json:"workspace,omitempty"`
 	WorkspaceMode     string          `json:"workspace_mode,omitempty"`
 	AllowedTools      []string        `json:"allowed_tools,omitempty"`
 	ContextData       json.RawMessage `json:"context_data,omitempty"`
@@ -134,6 +146,8 @@ type RunRequest struct {
 // RunResponse defines the structured outcome from POST /v1/agent/run.
 type RunResponse struct {
 	RunID            string                `json:"run_id"`
+	SessionID        string                `json:"session_id,omitempty"`
+	Workspace        string                `json:"workspace,omitempty"`
 	Status           string                `json:"status"`
 	Output           string                `json:"output"`
 	Answer           string                `json:"answer,omitempty"`
@@ -154,6 +168,9 @@ func (s *Server) prepareExecution(r *http.Request, req RunRequest) (config.Confi
 	}
 
 	runCfg := s.cfg
+	if strings.TrimSpace(req.Workspace) != "" && (s.cfg.WorkspaceMode != "local" || (req.WorkspaceMode != "" && !strings.EqualFold(req.WorkspaceMode, "local"))) {
+		return config.Config{}, nil, nil, "", agent.RunConfig{}, nop, errors.New("workspace needs workspace_mode local on a server started with --workspace-mode local")
+	}
 	if req.WorkspaceMode != "" {
 		runCfg.WorkspaceMode = req.WorkspaceMode
 	}
@@ -223,6 +240,28 @@ func (s *Server) prepareExecution(r *http.Request, req RunRequest) (config.Confi
 			return config.Config{}, nil, nil, "", agent.RunConfig{}, cleanup, errors.New("this server has no local workspace; use workspace_mode none or ephemeral")
 		}
 		reg = s.tools
+		if s.cfg.WorkspaceMode == "local" {
+			dir, err := s.projectDir(req.Workspace, goal)
+			if err != nil {
+				return config.Config{}, nil, nil, "", agent.RunConfig{}, cleanup, err
+			}
+			if root, _ := filepath.EvalSymlinks(s.cfg.WorkspaceRoot); dir != root {
+				ws, err := safety.NewWorkspace(dir)
+				if err != nil {
+					return config.Config{}, nil, nil, "", agent.RunConfig{}, cleanup, err
+				}
+				pReg, err := tool.NewRegistry(s.cfg.MaxToolOutputBytes, s.cfg.ToolTimeout)
+				if err != nil {
+					return config.Config{}, nil, nil, "", agent.RunConfig{}, cleanup, err
+				}
+				if err := builtin.RegisterAll(pReg, ws, s.cfg.AllowWrite); err != nil {
+					return config.Config{}, nil, nil, "", agent.RunConfig{}, cleanup, err
+				}
+				reg = pReg
+			}
+			runCfg.WorkspaceRoot = dir
+			runCfg.WorkspaceMode = "local"
+		}
 	}
 
 	if len(req.AllowedTools) > 0 {
@@ -288,6 +327,11 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sid, err := sessionID(req.SessionID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	runCfg, provider, reg, goal, rc, cleanup, err := s.prepareExecution(r, req)
 	defer cleanup()
 	if err != nil {
@@ -295,8 +339,9 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := builtin.WithScratchpadSession(r.Context(), rc.RunID)
-	defer builtin.CleanupScratchpad(rc.RunID)
+	turnCtx, endTurn := s.startTurn(r.Context(), sid)
+	defer endTurn()
+	ctx := builtin.WithScratchpadSession(turnCtx, sid)
 
 	eng, err := agent.NewEngine(runCfg, provider, reg, nil)
 	if err != nil {
@@ -312,6 +357,8 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 
 	resp := RunResponse{
 		RunID:            rc.RunID,
+		SessionID:        sid,
+		Workspace:        workspaceOf(runCfg),
 		Status:           "completed",
 		Output:           runRes.Answer,
 		Answer:           runRes.Answer,
@@ -344,6 +391,11 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sid, err := sessionID(req.SessionID)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	runCfg, provider, reg, goal, rc, cleanup, err := s.prepareExecution(r, req)
 	defer cleanup()
 	if err != nil {
@@ -356,6 +408,7 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
@@ -372,8 +425,32 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 		emitSSE(streamEventName(ev.Kind, legacyStream), ev)
 	})
 
-	ctx := builtin.WithScratchpadSession(r.Context(), rc.RunID)
-	defer builtin.CleanupScratchpad(rc.RunID)
+	turnCtx, endTurn := s.startTurn(r.Context(), sid)
+	defer endTurn()
+	ctx := builtin.WithScratchpadSession(turnCtx, sid)
+
+	// The session event comes first so a client can keep the id; comments
+	// keep proxies from closing the stream while the model is thinking.
+	emitSSE("session", map[string]string{"session_id": sid, "run_id": rc.RunID, "workspace": workspaceOf(runCfg)})
+	stopPing := make(chan struct{})
+	defer close(stopPing)
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopPing:
+				return
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				streamMu.Lock()
+				fmt.Fprint(w, ": ping\n\n")
+				flusher.Flush()
+				streamMu.Unlock()
+			}
+		}
+	}()
 
 	eng, err := agent.NewEngine(runCfg, provider, reg, observer)
 	if err != nil {
@@ -393,6 +470,8 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 	}
 	emitSSE(finalEvent, RunResponse{
 		RunID:            rc.RunID,
+		SessionID:        sid,
+		Workspace:        workspaceOf(runCfg),
 		Status:           "completed",
 		Output:           res.Answer,
 		Answer:           res.Answer,
@@ -405,6 +484,14 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 			"tool_calls":        res.Stats.ToolCalls,
 		},
 	})
+}
+
+// workspaceOf is the project folder a run used, when it has one.
+func workspaceOf(cfg config.Config) string {
+	if cfg.WorkspaceMode != "local" {
+		return ""
+	}
+	return cfg.WorkspaceRoot
 }
 
 func streamEventName(kind agent.EventKind, legacy bool) string {

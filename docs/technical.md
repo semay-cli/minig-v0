@@ -725,6 +725,9 @@ Pull request contents that reviewers expect:
 - Sandbox directories use the `minig-run-` prefix and are removed on every return path, including tool errors (`defer Cleanup`).
 - ACP stdout is JSON-RPC only. Progress for humans goes to stderr, and `minig acp` does not use the terminal renderer.
 - `GET /v1/health` does not require `MINIG_API_KEY` or a Keycloak token.
+- CORS preflights are answered only for origins in `MINIG_CORS_ORIGINS`, before auth; other origins get no CORS headers.
+- A request's `session_id` is the history session and scratchpad key; a new request in a session cancels the one still running there (waiting up to 10 s), and idle sessions are forgotten after 2 h. A request's `workspace` (local mode) must resolve, after symlinks, inside the server's workspace, and so must the folder picked from the prompt.
+- The stream's first event is `session`, and `: ping` comments go out every 15 s between events.
 - With Keycloak protection (`internal/auth`), every other route needs an access token whose signature matches a key from `KEYCLOAK_CERTIFICATE_URL` (RS/PS/ES 256–512 only, `alg` matching the key, no `crit` headers), with a future `exp`, `nbf` and `iat` not in the future, `iss` equal to `KEYCLOAK_ISSUER`, and the client in `aud` or `azp`; `KEYCLOAK_REQUIRED_ROLE` is looked up in `realm_access` and `resource_access.<client>`. The verified `auth.Principal` is in the request context (`auth.PrincipalFrom`). Only the standard library is used.
 - `.minig/` (history, active task, state, compact context) is written only when `AllowWrite` is true in `local` mode. A read-only run leaves the project untouched.
 - A plan never gains a commit, push, tag, deploy, or pull-request step the request did not ask for, whatever `AGENTS.md` says.

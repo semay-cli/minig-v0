@@ -44,13 +44,13 @@ These were checked against the real server:
 
 | What happens | Why |
 |---|---|
-| A page on another origin is blocked | minig sends no CORS headers. With a key set, the browser's preflight `OPTIONS` request gets `401`. |
+| A page on another origin is blocked | minig sends CORS headers only for the origins in `MINIG_CORS_ORIGINS` (empty by default). Without that, the browser's preflight `OPTIONS` request gets `401` when a key is set. |
 | A key in the page is public | Anyone can read it in the developer tools. |
 | Cookies do not work | minig accepts only `Authorization: Bearer <key>`. |
 | `EventSource` gets `405` | It sends `GET`, and it cannot send an `Authorization` header. |
 | Every caller gets every power | The key does not limit tools, modes, or models. |
 
-Adding CORS headers in a proxy would remove the first problem and keep all the others.
+Setting `MINIG_CORS_ORIGINS` removes the first problem and keeps all the others. For a Next.js app, see [nextjs-frontend.md](./nextjs-frontend.md).
 
 ---
 
@@ -265,6 +265,7 @@ The field names inside `stats` start with capital letters.
 
 | Event | Data | Show it as |
 |---|---|---|
+| `session` | `session_id`, `run_id`, `workspace` | Nothing; keep `session_id` for follow-ups. Always first. |
 | `plan` | `kind`, `message` | A progress line |
 | `task_start` | also `task_id`, `task_index`, `task_total` | "Step 2 of 5: …" |
 | `tool_start` | `task_id`, `message` | "Running: …" |
@@ -288,7 +289,7 @@ Rules for the client:
 ### 6.3 Timing
 
 - A run can take several minutes. In tests with a local 30B-class model, most database answers took 40 to 120 seconds.
-- **minig sends no heartbeat.** The stream can be silent for as long as one model call takes, and many proxies close a silent connection after 60 seconds. The backend must send a comment (`: ping`) at regular times. A comment may only go **between** two events, or it can damage one.
+- **minig sends a `: ping` comment every 15 seconds**, between events. Older builds sent none, so a backend that must also work with them should send its own pings. A comment may only go **between** two events, or it can damage one.
 - When the model server is down, minig can wait up to 4 minutes for it before it fails.
 - **There is no way to continue a broken stream.** Events have no ids. Sending the request again starts a new run, so ask the user first.
 
@@ -371,7 +372,7 @@ The answer is **Markdown** with headings, tables, lists, and code. Parts of it c
 
 ### 7.4 Follow-up questions
 
-**In `none` mode, minig remembers nothing between requests.** A question such as "which of those groups…" has no earlier answer to refer to. Your options:
+**In `none` mode, minig remembers nothing between requests.** (In `local` mode with writes on, the same `session_id` on each request links a plan, its confirmation and later `continue` messages, as in a Zed thread; see [nextjs-frontend.md §6](./nextjs-frontend.md#6-conversations).) A question such as "which of those groups…" has no earlier answer to refer to. Your options:
 
 1. **Ask complete questions.** This is the most reliable. Tell users that each question stands alone.
 2. **Let the backend write a complete question**, for example "Which of the groups of user `clerk` in `blue_admin` give the scope `reports`?". Keep it within 800 bytes.
