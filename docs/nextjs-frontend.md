@@ -47,9 +47,12 @@ LLAMA_CPP_URL=http://127.0.0.1:8080
 LLAMA_CPP_MODEL=local
 # LLAMA_CPP_API_KEY=
 MINIG_DB_GRAPHQL_URL=http://localhost:9500
-# Only when db-introspect requires a token. A placeholder such as
-# "Bearer YOUR_TOKEN" is sent as-is and makes protected calls fail.
-# MINIG_DB_GRAPHQL_AUTH=Bearer <access-token>
+# When db-introspect requires Keycloak tokens: a client, so minig gets and
+# renews its own tokens (they expire after minutes). A placeholder such as
+# "Bearer YOUR_TOKEN" in MINIG_DB_GRAPHQL_AUTH is sent as-is and fails.
+# MINIG_DB_GRAPHQL_TOKEN_URL=https://keycloak.example.com/realms/<realm>/protocol/openid-connect/token
+# MINIG_DB_GRAPHQL_CLIENT_ID=minig-svc
+# MINIG_DB_GRAPHQL_CLIENT_SECRET=<client secret>
 
 # Server only
 MINIG_SERVER_HOST=127.0.0.1                 # the default is 0.0.0.0 (every interface)

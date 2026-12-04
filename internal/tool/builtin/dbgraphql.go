@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/auth"
 )
 
 // dbGraphQLTool reads the live database service over GraphQL. The endpoint
@@ -35,6 +37,10 @@ type dbGraphQLTool struct {
 	endpoint string
 	auth     string
 	client   *http.Client
+	// tokens, when set, gets the bearer token from Keycloak with the client
+	// credentials grant instead of the fixed auth header.
+	tokens    tokenSource
+	configErr error
 
 	mu     sync.Mutex
 	url    string // the URL that answered GraphQL
@@ -55,7 +61,55 @@ func newDBGraphQLTool() *dbGraphQLTool {
 	if auth == "" {
 		auth = defaultDBAuth
 	}
-	return &dbGraphQLTool{endpoint: endpoint, auth: auth}
+	t := &dbGraphQLTool{endpoint: endpoint, auth: auth}
+	t.tokens, t.configErr = dbTokenSource()
+	return t
+}
+
+// tokenSource is auth.ClientCredentials.
+type tokenSource interface {
+	Token(ctx context.Context) (string, error)
+	Invalidate(token string)
+	Current() string
+}
+
+var (
+	tokenSourcesMu sync.Mutex
+	tokenSources   = map[string]*auth.ClientCredentials{}
+)
+
+// dbTokenSource reads the client credentials settings. It is nil when none
+// are set; the tool is rebuilt for each prompt, so one source per client is
+// kept for the whole process and its token is reused until it expires.
+func dbTokenSource() (tokenSource, error) {
+	cc := &auth.ClientCredentials{
+		TokenURL:          strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_TOKEN_URL")),
+		ClientID:          strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_CLIENT_ID")),
+		ClientSecret:      strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_CLIENT_SECRET")),
+		Scope:             strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_SCOPE")),
+		AllowInsecureHTTP: strings.EqualFold(strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP")), "true"),
+	}
+	if file := strings.TrimSpace(os.Getenv("MINIG_DB_GRAPHQL_CLIENT_SECRET_FILE")); file != "" && cc.ClientSecret == "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return nil, fmt.Errorf("read MINIG_DB_GRAPHQL_CLIENT_SECRET_FILE: %w", err)
+		}
+		cc.ClientSecret = strings.TrimSpace(string(raw))
+	}
+	if cc.TokenURL == "" && cc.ClientID == "" && cc.ClientSecret == "" {
+		return nil, nil
+	}
+	if err := cc.Check(); err != nil {
+		return nil, fmt.Errorf("database service login: %w (settings MINIG_DB_GRAPHQL_TOKEN_URL, MINIG_DB_GRAPHQL_CLIENT_ID, MINIG_DB_GRAPHQL_CLIENT_SECRET)", err)
+	}
+	key := strings.Join([]string{cc.TokenURL, cc.ClientID, cc.ClientSecret, cc.Scope}, "\x00")
+	tokenSourcesMu.Lock()
+	defer tokenSourcesMu.Unlock()
+	if kept := tokenSources[key]; kept != nil {
+		return kept, nil
+	}
+	tokenSources[key] = cc
+	return cc, nil
 }
 
 func (t *dbGraphQLTool) Name() string               { return "db_graphql" }
@@ -208,6 +262,11 @@ func upperKey(items []map[string]any, key string) []map[string]any {
 }
 
 func (t *dbGraphQLTool) redact(s string) string {
+	if t.tokens != nil {
+		if tok := t.tokens.Current(); len(tok) >= 4 {
+			s = strings.ReplaceAll(s, tok, "[redacted]")
+		}
+	}
 	if t.auth == defaultDBAuth || len(t.auth) < 4 {
 		return s
 	}
@@ -301,9 +360,18 @@ func (t *dbGraphQLTool) post(ctx context.Context, query string, vars map[string]
 		if err != nil {
 			return nil, err
 		}
+		if status == http.StatusUnauthorized && t.tokens != nil {
+			// The token may have been revoked or signed with a rotated key:
+			// get a new one and try once more.
+			if status, raw, err = t.send(ctx, target, body, true); err != nil {
+				return nil, err
+			}
+		}
 		switch {
+		case (status == http.StatusUnauthorized || status == http.StatusForbidden) && t.tokens != nil:
+			return nil, fmt.Errorf("the database service refused the access token from MINIG_DB_GRAPHQL_TOKEN_URL (HTTP %d); check that client %q has the roles and audience the service requires", status, os.Getenv("MINIG_DB_GRAPHQL_CLIENT_ID"))
 		case status == http.StatusUnauthorized || status == http.StatusForbidden:
-			return nil, fmt.Errorf("the database service refused the Authorization header (HTTP %d); set MINIG_DB_GRAPHQL_AUTH to the full header value", status)
+			return nil, fmt.Errorf("the database service refused the Authorization header (HTTP %d); set MINIG_DB_GRAPHQL_AUTH to the full header value, or MINIG_DB_GRAPHQL_TOKEN_URL, MINIG_DB_GRAPHQL_CLIENT_ID and MINIG_DB_GRAPHQL_CLIENT_SECRET to get tokens from Keycloak", status)
 		case status == http.StatusNotFound || status == http.StatusMethodNotAllowed:
 			lastErr = fmt.Errorf("no GraphQL endpoint at %s (HTTP %d)", target, status)
 			continue
@@ -340,14 +408,30 @@ func (t *dbGraphQLTool) post(ctx context.Context, query string, vars map[string]
 	return nil, lastErr
 }
 
-func (t *dbGraphQLTool) send(ctx context.Context, target string, body []byte) (int, []byte, error) {
+// send posts one request. With fresh set, the kept access token is dropped
+// first, so a new one is fetched.
+func (t *dbGraphQLTool) send(ctx context.Context, target string, body []byte, fresh ...bool) (int, []byte, error) {
+	if t.configErr != nil {
+		return 0, nil, t.configErr
+	}
+	header := t.auth
+	if t.tokens != nil {
+		if len(fresh) > 0 && fresh[0] {
+			t.tokens.Invalidate(t.tokens.Current())
+		}
+		token, err := t.tokens.Token(ctx)
+		if err != nil {
+			return 0, nil, fmt.Errorf("database service login: %w", err)
+		}
+		header = "Bearer " + token
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", t.auth)
+	req.Header.Set("Authorization", header)
 	client := t.client
 	if client == nil {
 		client = &http.Client{

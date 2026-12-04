@@ -200,3 +200,49 @@ func TestDBGraphQLRowsArePrintedCompactly(t *testing.T) {
 		}
 	}
 }
+
+func TestDBGraphQLGetsTokensWithClientCredentials(t *testing.T) {
+	// Test fixture: the token endpoint hands out tok-1, then tok-2; the
+	// service accepts only tok-2, as after Keycloak revoked tok-1.
+	var issued int
+	kc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		if r.PostForm.Get("client_id") != "minig-svc" || r.PostForm.Get("client_secret") != "test-secret" || r.PostForm.Get("grant_type") != "client_credentials" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		issued++
+		fmt.Fprintf(w, `{"access_token":"tok-%d","token_type":"Bearer","expires_in":300}`, issued)
+	}))
+	defer kc.Close()
+	srv, _ := dbServer(t, "Bearer tok-2")
+
+	t.Setenv("MINIG_DB_GRAPHQL_URL", srv.URL)
+	t.Setenv("MINIG_DB_GRAPHQL_AUTH", "")
+	t.Setenv("MINIG_DB_GRAPHQL_TOKEN_URL", kc.URL+"/realms/test/protocol/openid-connect/token")
+	t.Setenv("MINIG_DB_GRAPHQL_CLIENT_ID", "minig-svc")
+	t.Setenv("MINIG_DB_GRAPHQL_CLIENT_SECRET", "test-secret")
+	db := newDBGraphQLTool()
+	if db.tokens == nil || db.configErr != nil {
+		t.Fatalf("token source %v %v", db.tokens, db.configErr)
+	}
+	out, err := db.Execute(context.Background(), nil)
+	if err != nil || !strings.Contains(out, "users") || issued != 2 {
+		t.Fatalf("a refused token is replaced once: %q %v (%d tokens)", out, err, issued)
+	}
+	// A rebuilt tool (each prompt builds its tools) reuses the kept token.
+	if _, err := newDBGraphQLTool().Execute(context.Background(), nil); err != nil || issued != 2 {
+		t.Fatalf("token reused: %v (%d tokens)", err, issued)
+	}
+	_, err = db.Execute(context.Background(), json.RawMessage(`{"action":"query","query":"{ leak }"}`))
+	if err == nil || strings.Contains(err.Error(), "tok-2") || strings.Contains(err.Error(), "test-secret") {
+		t.Fatalf("the token must be redacted: %v", err)
+	}
+
+	t.Setenv("MINIG_DB_GRAPHQL_CLIENT_SECRET", "")
+	if broken := newDBGraphQLTool(); broken.configErr == nil {
+		t.Fatal("a client ID without a secret must be reported")
+	} else if _, err := broken.Execute(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "MINIG_DB_GRAPHQL_CLIENT_SECRET") {
+		t.Fatalf("missing secret: %v", err)
+	}
+}

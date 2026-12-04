@@ -114,6 +114,10 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_MCP_SERVERS` | `--mcp` | Extra external MCP servers, separated by `;` |
 | `MINIG_DB_GRAPHQL_URL` | | Database service for `db_graphql` (default `http://localhost:9500`; `off` disables it) |
 | `MINIG_DB_GRAPHQL_AUTH` | | The full `Authorization` value for that service. Until it is set, the literal `{PlaceHolder}` is sent |
+| `MINIG_DB_GRAPHQL_TOKEN_URL` | | Keycloak token endpoint; with the client ID and secret, minig gets and renews its own access tokens (client credentials grant) instead of using `MINIG_DB_GRAPHQL_AUTH` |
+| `MINIG_DB_GRAPHQL_CLIENT_ID` / `_CLIENT_SECRET` | | The confidential client for that grant. `MINIG_DB_GRAPHQL_CLIENT_SECRET_FILE` reads the secret from a file instead |
+| `MINIG_DB_GRAPHQL_SCOPE` | | Optional scope for the token request |
+| `MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP` | | `true` allows a plain `http://` token URL on a host other than localhost |
 | `MINIG_GITLAB_URL` / `_TOKEN` / `_PROJECTS` | | GitLab for `gitlab`. The URL defaults to `https://gitlab.com`. The projects are full paths or ids, separated by commas. Add `_2` to `_9` to each name for more servers |
 | `MINIG_GRAFANA_URL` / `MINIG_GRAFANA_TOKEN` | | Grafana for `lgtm`, which reads Loki, Tempo, and Mimir through it |
 | `MINIG_GRAFANA_LOKI_UID` / `_TEMPO_UID` / `_MIMIR_UID` | | Which data source to use |
@@ -706,6 +710,42 @@ A filter is `{"column":"id","operator":"GTE","value":1}` and an order is `{"colu
 
 Prefer the built-in actions: their output is shorter, and `describe` includes foreign keys. Planning reads table structure only. Row values go to the model and into the step records under `.minig/`, so name the `columns` you need on tables that hold personal data or secrets.
 
+#### Logging in with client credentials
+
+When the service is protected by Keycloak (db-introspect with `KEYCLOAK_*` set), a fixed token in `MINIG_DB_GRAPHQL_AUTH` stops working when it expires, usually after 5 minutes. Give minig a client instead, and it gets its own tokens with the OAuth2 client credentials grant:
+
+```bash
+export MINIG_DB_GRAPHQL_TOKEN_URL="https://keycloak.example.com/realms/<realm>/protocol/openid-connect/token"
+export MINIG_DB_GRAPHQL_CLIENT_ID="minig-svc"
+export MINIG_DB_GRAPHQL_CLIENT_SECRET="<client secret>"      # or MINIG_DB_GRAPHQL_CLIENT_SECRET_FILE=/path/to/secret
+# export MINIG_DB_GRAPHQL_SCOPE="openid"                    # optional
+```
+
+How it behaves:
+
+- The token is fetched on the first database call and kept until 30 seconds before it expires (`expires_in`), then fetched again. A new prompt does not fetch a new token while the old one is valid.
+- When the service answers `401`, the token is dropped and a new one is fetched once (Keycloak revoked it, or rotated its keys). A `403` is not retried: the token is valid but lacks permission.
+- The client ID and secret go in the form body (`client_secret_post`), which Keycloak's default client authenticator accepts. Redirects are not followed, so the secret only goes to the configured URL.
+- The token URL must be HTTPS, except on `localhost`. For a trusted internal `http://` Keycloak, set `MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP=true`.
+- These settings take precedence over `MINIG_DB_GRAPHQL_AUTH`. If only some of them are set, every database call fails with a message that names what is missing.
+- The token and the secret are redacted from tool output, and the model never sees them.
+
+**In Keycloak:** create a confidential client (Client authentication on) with **Service accounts roles** enabled; the standard flow can stay off. Give its service account the roles db-introspect requires (`KEYCLOAK_REQUIRED_ROLE` there). db-introspect accepts a token whose `azp` or `aud` is its own `KEYCLOAK_CLIENT_ID`: either use that same client for minig, or add an audience mapper to minig's client that puts db-introspect's client ID into `aud`.
+
+**In Zed:**
+
+```json
+"env": {
+  "LLAMA_CPP_URL": "http://127.0.0.1:8080",
+  "MINIG_DB_GRAPHQL_URL": "http://localhost:9500",
+  "MINIG_DB_GRAPHQL_TOKEN_URL": "https://keycloak.example.com/realms/<realm>/protocol/openid-connect/token",
+  "MINIG_DB_GRAPHQL_CLIENT_ID": "minig-svc",
+  "MINIG_DB_GRAPHQL_CLIENT_SECRET": "<client secret>"
+}
+```
+
+Remove `MINIG_DB_GRAPHQL_AUTH` from that block; it is not used when a client is set.
+
 #### Questions in plain words
 
 A question of up to 800 characters about stored data is answered from the database without naming `db_graphql`:
@@ -838,7 +878,9 @@ File tools resolve every path under the workspace root and reject symlink escape
 | `Stopped at the step limit (40)` | The run used every step. Send `continue`, or raise `--max-tasks` / `MINIG_MAX_MICRO_TASKS` (up to 80). |
 | `Nothing was written, because no plan was approved` | The last plan and its problems are in the answer and `.minig/PLAN.md`. If the first line says `planning stopped in round …`, the model server failed or restarted, or the token budget ran out. Run it again, or say more in the request, for example with `Done When:` and `Constraints:`. |
 | `port … is already used by another program` | Free the port or name another one, then say `continue`. minig never stops a program it did not start. |
-| `refused the Authorization header` | Set `MINIG_DB_GRAPHQL_AUTH` to the full header value, then restart minig. |
+| `refused the Authorization header` | Set `MINIG_DB_GRAPHQL_AUTH` to the full header value, or set a client for the client credentials grant, then restart minig. |
+| `refused the access token from MINIG_DB_GRAPHQL_TOKEN_URL` | Keycloak issued a token, but the service did not accept it. Give the client's service account the required role, and make db-introspect's client ID appear in `aud` or `azp`. |
+| `database service login: the token endpoint refused the client` | Wrong client ID or secret, Client authentication off, or Service accounts roles not enabled on the client. |
 | `continue` starts a new task instead of resuming | No unfinished task is recorded. History is written only with writes on in `local` mode; a CLI run needs `--write`. |
 | The agent made a commit you did not ask for | Rebuild: commit, push, tag, deploy, and pull-request steps are now dropped unless the request asks for them. |
 | Old behavior in the IDE after an update | The editor still runs the old `minig acp` process. Restart the agent server. |

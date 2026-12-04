@@ -79,7 +79,7 @@ Set these variables for the `minig serve` process. Never set them in the web app
 
 | Tool | Variables | Notes |
 |---|---|---|
-| `db_graphql` | `MINIG_DB_GRAPHQL_URL`, `MINIG_DB_GRAPHQL_AUTH` | **The URL has no default in this mode.** Set it, for example to `http://localhost:9500`. The second variable is the whole `Authorization` value. |
+| `db_graphql` | `MINIG_DB_GRAPHQL_URL`, `MINIG_DB_GRAPHQL_AUTH` | **The URL has no default in this mode.** Set it, for example to `http://localhost:9500`. The second variable is the whole `Authorization` value; for a Keycloak-protected service, set `MINIG_DB_GRAPHQL_TOKEN_URL`, `MINIG_DB_GRAPHQL_CLIENT_ID` and `MINIG_DB_GRAPHQL_CLIENT_SECRET` instead, and minig renews its tokens itself. |
 | `gitlab` | `MINIG_GITLAB_URL`, `MINIG_GITLAB_TOKEN`, `MINIG_GITLAB_PROJECTS` | Full project paths, separated by commas. |
 | `lgtm` | `MINIG_GRAFANA_URL`, `MINIG_GRAFANA_TOKEN`; or a URL for each service | Logs, traces, and metrics. |
 
