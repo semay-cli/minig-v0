@@ -1,6 +1,7 @@
 package llamacpp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -17,7 +18,6 @@ import (
 
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/textutil"
-
 	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
@@ -29,6 +29,8 @@ const (
 	DefaultOutputToken = 1024
 	MaxResponseBytes   = 1 << 20
 	MaxMetadataBytes   = 64 * 1024
+	MaxStreamLineBytes = 64 * 1024
+	MaxStreamToolCalls = 64
 )
 
 // Client communicates with a llama.cpp OpenAI-compatible HTTP server.
@@ -41,6 +43,12 @@ type Client struct {
 	// per-token allowance, because a non-streamed reply arrives only when the
 	// whole generation is done.
 	timeout time.Duration
+}
+
+// StreamChunk represents a single incremental update from an SSE stream.
+type StreamChunk struct {
+	Content   string
+	Reasoning string
 }
 
 // perTokenAllowance is the extra deadline per requested output token.
@@ -105,6 +113,7 @@ func (c *Client) Close() {
 func (c *Client) CheckHealth(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+
 	// Try /health first
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
 	if err != nil {
@@ -120,7 +129,6 @@ func (c *Client) CheckHealth(ctx context.Context) error {
 		if resp.StatusCode == http.StatusOK {
 			return nil
 		}
-		// If 404, fallback to /props
 		if resp.StatusCode != http.StatusNotFound {
 			return fmt.Errorf("llama.cpp health endpoint returned %s", resp.Status)
 		}
@@ -221,40 +229,74 @@ func (c *Client) CountTokens(ctx context.Context, model string, messages []llm.M
 	return decoded.InputTokens, nil
 }
 
-// Chat executes a non-streaming completion against /v1/chat/completions.
-func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatResponse, error) {
-	return c.complete(ctx, input, true)
+type chatRequestOpts struct {
+	stream        bool
+	quietThinking bool
+	includeUsage  bool
 }
 
-func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThinking bool) (llm.ChatResponse, error) {
+// Chat executes a non-streaming completion against /v1/chat/completions.
+func (c *Client) Chat(ctx context.Context, input llm.ChatRequest) (llm.ChatResponse, error) {
+	maxTokens, err := validateChatInput(input)
+	if err != nil {
+		return llm.ChatResponse{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.chatDeadline(maxTokens))
+	defer cancel()
+
+	return c.complete(ctx, input, maxTokens, chatRequestOpts{
+		stream:        false,
+		quietThinking: true,
+	})
+}
+
+// ChatStream executes a streaming SSE completion against /v1/chat/completions.
+// onChunk is called for each content or reasoning delta; returning a non-nil
+// error aborts the stream.
+func (c *Client) ChatStream(
+	ctx context.Context,
+	input llm.ChatRequest,
+	onChunk func(StreamChunk) error,
+) (llm.ChatResponse, error) {
+	maxTokens, err := validateChatInput(input)
+	if err != nil {
+		return llm.ChatResponse{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.chatDeadline(maxTokens))
+	defer cancel()
+
+	return c.completeStream(ctx, input, maxTokens, chatRequestOpts{
+		stream:        true,
+		quietThinking: true,
+		includeUsage:  true,
+	}, onChunk)
+}
+
+func validateChatInput(input llm.ChatRequest) (int, error) {
 	if strings.TrimSpace(input.Model) == "" {
-		return llm.ChatResponse{}, errors.New("model must not be empty")
+		return 0, errors.New("model must not be empty")
 	}
 	maxTokens := input.MaxTokens
 	if maxTokens == 0 {
 		maxTokens = DefaultOutputToken
 	}
 	if maxTokens < 1 || maxTokens > MaxOutputTokens {
-		return llm.ChatResponse{}, fmt.Errorf("max tokens must be between 1 and %d", MaxOutputTokens)
+		return 0, fmt.Errorf("max tokens must be between 1 and %d", MaxOutputTokens)
 	}
 	if input.Temperature < 0 || input.Temperature > 2 {
-		return llm.ChatResponse{}, errors.New("temperature must be between 0 and 2")
+		return 0, errors.New("temperature must be between 0 and 2")
 	}
-	ctx, cancel := context.WithTimeout(ctx, c.chatDeadline(maxTokens))
-	defer cancel()
+	return maxTokens, nil
+}
 
+func (c *Client) buildChatHTTPRequest(ctx context.Context, input llm.ChatRequest, maxTokens int, opts chatRequestOpts) (*http.Request, error) {
 	wireMsgs, err := toWireMessages(input.Messages)
 	if err != nil {
-		return llm.ChatResponse{}, err
+		return nil, err
 	}
 	wireTools, err := toWireTools(input.Tools)
 	if err != nil {
-		return llm.ChatResponse{}, err
-	}
-
-	toolChoice := ""
-	if len(wireTools) > 0 {
-		toolChoice = "auto"
+		return nil, err
 	}
 
 	requestPayload := map[string]any{
@@ -263,39 +305,47 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 		"tools":       wireTools,
 		"max_tokens":  maxTokens,
 		"temperature": input.Temperature,
-		"stream":      false,
+		"stream":      opts.stream,
 	}
-	if toolChoice != "" {
-		requestPayload["tool_choice"] = toolChoice
+	if opts.stream && opts.includeUsage {
+		requestPayload["stream_options"] = map[string]any{"include_usage": true}
+	}
+	if len(wireTools) > 0 {
+		requestPayload["tool_choice"] = "auto"
 	}
 	if len(input.ResponseFormat) > 0 {
 		requestPayload["response_format"] = input.ResponseFormat
 	}
 	// Small local models spend the whole token budget in a thinking trace and
 	// never emit the tool call or the JSON plan. Ask the template to skip it.
-	if quietThinking {
+	if opts.quietThinking {
 		requestPayload["chat_template_kwargs"] = map[string]any{"enable_thinking": false}
 	}
 
 	body, err := json.Marshal(requestPayload)
 	if err != nil {
-		return llm.ChatResponse{}, fmt.Errorf("encode chat request: %w", err)
+		return nil, fmt.Errorf("encode chat request: %w", err)
 	}
 
 	targetURL := c.baseURL
 	if strings.TrimSpace(input.BaseURL) != "" {
-		normalized, err := normalizeBaseURL(input.BaseURL, true)
-		if err == nil {
-			targetURL = normalized
+		normalized, err := normalizeBaseURL(input.BaseURL, c.allowRemote)
+		if err != nil {
+			return nil, fmt.Errorf("invalid request base URL: %w", err)
 		}
+		targetURL = normalized
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL+"/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
-		return llm.ChatResponse{}, fmt.Errorf("create chat request: %w", err)
+		return nil, fmt.Errorf("create chat request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	if opts.stream {
+		req.Header.Set("Accept", "text/event-stream")
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 
 	targetKey := c.apiKey
 	if strings.TrimSpace(input.APIKey) != "" {
@@ -303,6 +353,14 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 	}
 	if targetKey != "" {
 		req.Header.Set("Authorization", "Bearer "+targetKey)
+	}
+	return req, nil
+}
+
+func (c *Client) complete(ctx context.Context, input llm.ChatRequest, maxTokens int, opts chatRequestOpts) (llm.ChatResponse, error) {
+	req, err := c.buildChatHTTPRequest(ctx, input, maxTokens, opts)
+	if err != nil {
+		return llm.ChatResponse{}, err
 	}
 
 	resp, err := c.http.Do(req)
@@ -321,13 +379,13 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 	if resp.StatusCode != http.StatusOK {
 		if resp.StatusCode == http.StatusBadRequest {
 			msg := strings.ToLower(extractErrorMessage(respBody) + " " + string(respBody))
-			if quietThinking && (strings.Contains(msg, "chat_template") || strings.Contains(msg, "enable_thinking")) {
-				return c.complete(ctx, input, false)
+			if opts.quietThinking && (strings.Contains(msg, "chat_template") || strings.Contains(msg, "enable_thinking")) {
+				opts.quietThinking = false
+				return c.complete(ctx, input, maxTokens, opts)
 			}
 			if len(input.ResponseFormat) > 0 {
-				// Older llama.cpp builds reject response_format. Retry once without it.
 				input.ResponseFormat = nil
-				return c.complete(ctx, input, quietThinking)
+				return c.complete(ctx, input, maxTokens, opts)
 			}
 		}
 		return llm.ChatResponse{}, fmt.Errorf("chat endpoint returned %s: %s", resp.Status, extractErrorMessage(respBody))
@@ -355,16 +413,6 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 	}
 
 	choice := decoded.Choices[0]
-	cleanContent, inlineThought := textutil.StripThink(choice.Message.Content)
-	reasoning := strings.TrimSpace(choice.Message.ReasoningContent)
-	if inlineThought != "" {
-		if reasoning != "" {
-			reasoning += "\n" + inlineThought
-		} else {
-			reasoning = inlineThought
-		}
-	}
-
 	toolCalls := make([]llm.ToolCall, 0, len(choice.Message.ToolCalls))
 	for i, tc := range choice.Message.ToolCalls {
 		name := strings.TrimSpace(tc.Function.Name)
@@ -389,6 +437,237 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 		})
 	}
 
+	return finalizeChatResponse(
+		input,
+		choice.Message.Content,
+		choice.Message.ReasoningContent,
+		toolCalls,
+		choice.FinishReason,
+		decoded.Usage.PromptTokens,
+		decoded.Usage.CompletionTokens,
+	), nil
+}
+
+func (c *Client) completeStream(
+	ctx context.Context,
+	input llm.ChatRequest,
+	maxTokens int,
+	opts chatRequestOpts,
+	onChunk func(StreamChunk) error,
+) (llm.ChatResponse, error) {
+	req, err := c.buildChatHTTPRequest(ctx, input, maxTokens, opts)
+	if err != nil {
+		return llm.ChatResponse{}, err
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return llm.ChatResponse{}, fmt.Errorf("llama.cpp stream request failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, MaxMetadataBytes+1))
+		if resp.StatusCode == http.StatusBadRequest {
+			msg := strings.ToLower(extractErrorMessage(errBody) + " " + string(errBody))
+			if opts.quietThinking && (strings.Contains(msg, "chat_template") || strings.Contains(msg, "enable_thinking")) {
+				opts.quietThinking = false
+				return c.completeStream(ctx, input, maxTokens, opts, onChunk)
+			}
+			if opts.includeUsage && strings.Contains(msg, "stream_options") {
+				opts.includeUsage = false
+				return c.completeStream(ctx, input, maxTokens, opts, onChunk)
+			}
+			if len(input.ResponseFormat) > 0 {
+				input.ResponseFormat = nil
+				return c.completeStream(ctx, input, maxTokens, opts, onChunk)
+			}
+		}
+		return llm.ChatResponse{}, fmt.Errorf("chat stream endpoint returned %s: %s", resp.Status, extractErrorMessage(errBody))
+	}
+
+	return c.readSSEStream(resp.Body, input, onChunk)
+}
+
+type sseChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
+}
+
+func (c *Client) readSSEStream(
+	body io.Reader,
+	input llm.ChatRequest,
+	onChunk func(StreamChunk) error,
+) (llm.ChatResponse, error) {
+	limited := &io.LimitedReader{R: body, N: MaxResponseBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 4096), MaxStreamLineBytes)
+
+	var (
+		contentBuf   strings.Builder
+		reasoningBuf strings.Builder
+		finishReason string
+		promptTokens int
+		compTokens   int
+	)
+
+	type partialToolCall struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	var toolBuilders []*partialToolCall
+
+	for scanner.Scan() {
+		if limited.N == 0 {
+			return llm.ChatResponse{}, fmt.Errorf("chat stream exceeds %d bytes", MaxResponseBytes)
+		}
+
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "[DONE]" {
+			break
+		}
+
+		var chunk sseChunk
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			return llm.ChatResponse{}, fmt.Errorf("decode stream chunk: %w", err)
+		}
+
+		if chunk.Usage != nil {
+			promptTokens = chunk.Usage.PromptTokens
+			compTokens = chunk.Usage.CompletionTokens
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+
+		ch := chunk.Choices[0]
+		if ch.FinishReason != "" {
+			finishReason = ch.FinishReason
+		}
+
+		delta := ch.Delta
+		if delta.Content != "" {
+			contentBuf.WriteString(delta.Content)
+		}
+		if delta.ReasoningContent != "" {
+			reasoningBuf.WriteString(delta.ReasoningContent)
+		}
+		if (delta.Content != "" || delta.ReasoningContent != "") && onChunk != nil {
+			if err := onChunk(StreamChunk{
+				Content:   delta.Content,
+				Reasoning: delta.ReasoningContent,
+			}); err != nil {
+				return llm.ChatResponse{}, err
+			}
+		}
+
+		for _, tc := range delta.ToolCalls {
+			if tc.Index < 0 || tc.Index >= MaxStreamToolCalls {
+				return llm.ChatResponse{}, fmt.Errorf("invalid streamed tool call index %d", tc.Index)
+			}
+			for len(toolBuilders) <= tc.Index {
+				toolBuilders = append(toolBuilders, &partialToolCall{})
+			}
+			b := toolBuilders[tc.Index]
+			if tc.ID != "" {
+				b.id = tc.ID
+			}
+			if tc.Function.Name != "" {
+				b.name += tc.Function.Name
+			}
+			if tc.Function.Arguments != "" {
+				b.args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return llm.ChatResponse{}, fmt.Errorf("read chat stream: %w", err)
+	}
+	if limited.N == 0 {
+		return llm.ChatResponse{}, fmt.Errorf("chat stream exceeds %d bytes", MaxResponseBytes)
+	}
+
+	toolCalls := make([]llm.ToolCall, 0, len(toolBuilders))
+	for i, b := range toolBuilders {
+		name := strings.TrimSpace(b.name)
+		if name == "" {
+			return llm.ChatResponse{}, fmt.Errorf("tool call %d missing function name", i)
+		}
+		rawArgs := strings.TrimSpace(b.args.String())
+		if rawArgs == "" {
+			rawArgs = "{}"
+		}
+		if !json.Valid([]byte(rawArgs)) {
+			return llm.ChatResponse{}, fmt.Errorf("%w: tool call %q has invalid JSON arguments", llm.ErrMalformedToolCall, name)
+		}
+		id := strings.TrimSpace(b.id)
+		if id == "" {
+			id = fmt.Sprintf("call_%d", i+1)
+		}
+		toolCalls = append(toolCalls, llm.ToolCall{
+			ID:        id,
+			Name:      name,
+			Arguments: json.RawMessage(rawArgs),
+		})
+	}
+
+	return finalizeChatResponse(
+		input,
+		contentBuf.String(),
+		reasoningBuf.String(),
+		toolCalls,
+		finishReason,
+		promptTokens,
+		compTokens,
+	), nil
+}
+
+func finalizeChatResponse(
+	input llm.ChatRequest,
+	rawContent string,
+	rawReasoning string,
+	toolCalls []llm.ToolCall,
+	finishReason string,
+	promptTokens int,
+	completionTokens int,
+) llm.ChatResponse {
+	cleanContent, inlineThought := textutil.StripThink(rawContent)
+	reasoning := strings.TrimSpace(rawReasoning)
+	if inlineThought != "" {
+		if reasoning != "" {
+			reasoning += "\n" + inlineThought
+		} else {
+			reasoning = inlineThought
+		}
+	}
+
 	// Some local models print tool calls as text instead of native tool_calls.
 	// Parse that text even when this turn was not given a schema, so the agent
 	// can rebind the named tool instead of treating the markup as the answer.
@@ -402,23 +681,21 @@ func (c *Client) complete(ctx context.Context, input llm.ChatRequest, quietThink
 		}
 	}
 
-	promptTokens := decoded.Usage.PromptTokens
 	if promptTokens == 0 {
 		promptTokens = estimatePromptTokens(input.Messages, input.Tools)
 	}
-	completionTokens := decoded.Usage.CompletionTokens
 	if completionTokens == 0 {
-		completionTokens = textutil.EstimateTokens(choice.Message.Content)
+		completionTokens = textutil.EstimateTokens(rawContent)
 	}
 
 	return llm.ChatResponse{
 		Content:          cleanContent,
 		Reasoning:        reasoning,
 		ToolCalls:        toolCalls,
-		FinishReason:     choice.FinishReason,
+		FinishReason:     finishReason,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
-	}, nil
+	}
 }
 
 // XML / JSON fallback patterns for non-native llama.cpp tool calling
@@ -427,7 +704,7 @@ var (
 	jsonCodeBlockRegex = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\}|\\[.*?\\])\\s*```")
 )
 
-// parseFallbackToolCalls extracts structured tool calls from conversational content
+// parseFallbackToolCalls extracts structured tool calls from conversational content.
 func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 	var calls []llm.ToolCall
 
@@ -454,7 +731,6 @@ func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 					Name:      callItem.Name,
 					Arguments: args,
 				})
-				// Strip the <tool_call> block from cleaned text
 				cleaned = cleaned[:fullStart] + cleaned[fullEnd:]
 				offset += (fullEnd - fullStart)
 			}
@@ -464,7 +740,7 @@ func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 		}
 	}
 
-	// 2. Try markdown fenced code blocks with {"name": ..., "arguments": ...} or {"tool_calls": [...]}
+	// 2. Try markdown fenced code blocks with {"name": ..., "arguments": ...} or [{"name": ...}]
 	if matches := jsonCodeBlockRegex.FindAllStringSubmatchIndex(content, -1); len(matches) > 0 {
 		cleaned := content
 		offset := 0
@@ -473,7 +749,6 @@ func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 			groupStart, groupEnd := m[2]-offset, m[3]-offset
 			rawJSON := cleaned[groupStart:groupEnd]
 
-			// Check for single tool call {"name": "...", "arguments": ...}
 			var single struct {
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`
@@ -493,7 +768,6 @@ func parseFallbackToolCalls(content string) (string, []llm.ToolCall) {
 				continue
 			}
 
-			// Check for array of calls [{"name": "..."}]
 			var list []struct {
 				Name      string          `json:"name"`
 				Arguments json.RawMessage `json:"arguments"`

@@ -35,6 +35,27 @@ The settings you will most likely change:
 | `MINIG_SERVER_PORT` | `8090`. Not 8080 (llama.cpp) and not 7500 (v2-pg2). |
 | `MINIG_DB_GRAPHQL_*` | The database service, and its Keycloak client if it has one. |
 
+## The log
+
+Wherever it runs, `minig serve` writes to stderr: the startup line, errors, and **one line per request**:
+
+```
+2026-12-05T13:06:25+03:00 POST /v1/agent/stream 200 41s from=127.0.0.1 session=web-1 run=run-ab12… result=ok
+2026-12-05T13:06:25+03:00 GET /v1/tools 401 0s from=127.0.0.1
+```
+
+- `result` is set for agent runs: `ok`, `error`, or `canceled` (the caller went away, or a newer turn in the same session replaced it). A stream always answers `200` first, so `result` is what tells a failed run from a finished one.
+- Successful `/v1/health` calls are left out, because health probes call it often.
+- The line holds no prompt, answer, query string, header or key.
+- `MINIG_ACCESS_LOG=false` turns these lines off. `MINIG_DEBUG_PLAN=1` (plans and step verdicts) and `MINIG_DEBUG_WORKER=1` (model replies; `2` adds prompts) add much more detail.
+
+| Run with | Read the log |
+|---|---|
+| `deploy/minigctl` | `deploy/minigctl logs`, or `~/.local/state/minig/serve.log` |
+| `deploy/minig-serve.sh` | the terminal (add `2>&1 \| tee -a ~/.local/state/minig/serve.log` to keep a copy) |
+| systemd | `journalctl --user -u minig -f` |
+| Docker | `docker logs -f minig` |
+
 All other settings are described in the [agent guide](./agent-guide.md). Empty values mean "not set".
 
 ---

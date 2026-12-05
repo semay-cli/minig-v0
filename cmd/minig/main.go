@@ -219,6 +219,10 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 			return fmt.Errorf("listen on %s: %w", addr, err)
 		}
 
+		// One line per request on stderr; MINIG_ACCESS_LOG=false turns it off.
+		if v, err := strconv.ParseBool(strings.TrimSpace(os.Getenv("MINIG_ACCESS_LOG"))); err != nil || v {
+			srv.LogRequests(stderr)
+		}
 		httpServer := &http.Server{Handler: srv.Handler()}
 		fmt.Fprintf(stderr, "minig API server listening on http://%s (workspace_mode: %s, model: %s)\n", listener.Addr().String(), cfg.WorkspaceMode, cfg.Model)
 

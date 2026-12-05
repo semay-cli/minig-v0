@@ -125,6 +125,7 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_LOKI_URL` / `_AUTH` / `_TENANT` | | Loki without Grafana: address, full `Authorization` value, and `X-Scope-OrgID`. Tempo and Mimir have the same settings |
 | `MINIG_WEB_SEARCH` | | `off` disables `web_search` and the error lookup before planning |
 | `MINIG_SEARCH_URL` | | A SearXNG instance for `web_search` instead of DuckDuckGo |
+| `MINIG_ACCESS_LOG` | `true` | `minig serve` writes one line per request on stderr (method, path, status, time, session, run, result); `false` turns it off |
 | `MINIG_DEBUG_PLAN` | | `1` prints raw plans and step-check verdicts on stderr |
 | `MINIG_DEBUG_WORKER` | | `1` prints each worker reply on stderr, `2` adds the prompt |
 

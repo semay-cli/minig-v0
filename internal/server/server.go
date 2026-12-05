@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,8 @@ type Server struct {
 	tools    *tool.Registry
 	mux      *http.ServeMux
 	verifier tokenVerifier
+	// accessLog gets one line per request (LogRequests); nil is off.
+	accessLog io.Writer
 
 	sessMu   sync.Mutex
 	sessions map[string]*httpSession
@@ -60,10 +63,13 @@ func (s *Server) RequireTokens(v tokenVerifier) {
 
 // Handler returns the underlying http.Handler wrapped with authentication middleware.
 func (s *Server) Handler() http.Handler {
+	var h http.Handler
 	if s.verifier == nil {
-		return corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, nil, s.mux))
+		h = corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, nil, s.mux))
+	} else {
+		h = corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, s.verifier, s.mux))
 	}
-	return corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, s.verifier, s.mux))
+	return accessLogMiddleware(s.accessLog, h)
 }
 
 func (s *Server) registerRoutes() {
@@ -338,6 +344,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	noteRun(r.Context(), sid, rc.RunID)
 
 	turnCtx, endTurn := s.startTurn(r.Context(), sid)
 	defer endTurn()
@@ -350,6 +357,7 @@ func (s *Server) handleRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	runRes, err := eng.RunWithConfig(ctx, goal, rc)
+	noteResult(r.Context(), runResult(ctx, err))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -402,6 +410,7 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	noteRun(r.Context(), sid, rc.RunID)
 
 	legacyStream := r.URL.Path == "/v1/run/stream"
 
@@ -454,11 +463,13 @@ func (s *Server) handleRunStream(w http.ResponseWriter, r *http.Request) {
 
 	eng, err := agent.NewEngine(runCfg, provider, reg, observer)
 	if err != nil {
+		noteResult(r.Context(), "error")
 		emitSSE("error", map[string]string{"error": err.Error()})
 		return
 	}
 
 	res, err := eng.RunWithConfig(ctx, goal, rc)
+	noteResult(r.Context(), runResult(ctx, err))
 	if err != nil {
 		emitSSE("error", map[string]string{"error": err.Error()})
 		return
