@@ -1,0 +1,12 @@
+.git
+.idea
+bin
+examples
+docs
+skills
+*.md
+**/__pycache__
+**/.env
+**/*.env
+qodana.yaml
+api-requests.http

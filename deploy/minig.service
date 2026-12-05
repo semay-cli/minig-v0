@@ -1,0 +1,28 @@
+# systemd user service for minig serve.
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/minig.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now minig
+#   journalctl --user -u minig -f
+#
+# Runs as your user, so it can read and build the projects in your home
+# folder. To keep it running after you log out and start it at boot:
+#   sudo loginctl enable-linger "$USER"
+[Unit]
+Description=minig HTTP API (local agent)
+Documentation=file://%h/Documents/Enviroment/mcp-pg/minig-v0/docs/running-as-a-service.md
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/minig/minig.env
+ExecStart=%h/go/bin/minig serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+# Keep the agent from taking the whole machine; adjust to taste.
+MemoryMax=2G
+TasksMax=512
+
+[Install]
+WantedBy=default.target

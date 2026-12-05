@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# minigctl: run minig serve in the background without systemd.
+#
+#   deploy/minigctl start|stop|restart|status|logs [env-file]
+#
+# The process id is kept in $MINIG_STATE_DIR/serve.pid and its output in
+# $MINIG_STATE_DIR/serve.log (default ~/.local/state/minig).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+state="${MINIG_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/minig}"
+pidfile="$state/serve.pid"
+logfile="$state/serve.log"
+env_file="${2:-${MINIG_ENV_FILE:-$HOME/.config/minig/minig.env}}"
+mkdir -p "$state"
+
+running() {
+  [[ -f "$pidfile" ]] || return 1
+  local pid
+  pid="$(cat "$pidfile")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null \
+    && [[ "$(ps -o comm= -p "$pid" 2>/dev/null)" == minig* ]]
+}
+
+port() { sed -n 's/^MINIG_SERVER_PORT=//p' "$env_file" 2>/dev/null | tail -n1; }
+
+case "${1:-}" in
+  start)
+    if running; then echo "minig is already running (pid $(cat "$pidfile"))"; exit 0; fi
+    nohup "$here/minig-serve.sh" "$env_file" >>"$logfile" 2>&1 &
+    echo $! >"$pidfile"
+    sleep 1
+    if running; then
+      echo "minig started (pid $(cat "$pidfile")); log: $logfile"
+    else
+      echo "minig did not start; last lines of $logfile:" >&2
+      tail -n 5 "$logfile" >&2
+      rm -f "$pidfile"
+      exit 1
+    fi
+    ;;
+  stop)
+    if ! running; then echo "minig is not running"; rm -f "$pidfile"; exit 0; fi
+    pid="$(cat "$pidfile")"
+    kill "$pid"
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.25; done
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid"
+    rm -f "$pidfile"
+    echo "minig stopped"
+    ;;
+  restart)
+    "$0" stop "$env_file"
+    "$0" start "$env_file"
+    ;;
+  status)
+    if running; then
+      echo "minig is running (pid $(cat "$pidfile"))"
+      p="$(port)"
+      curl -s --max-time 6 "http://127.0.0.1:${p:-8090}/v1/health" && echo
+    else
+      echo "minig is not running"
+      exit 3
+    fi
+    ;;
+  logs)
+    tail -n 50 -f "$logfile"
+    ;;
+  *)
+    echo "usage: $0 start|stop|restart|status|logs [env-file]" >&2
+    exit 2
+    ;;
+esac

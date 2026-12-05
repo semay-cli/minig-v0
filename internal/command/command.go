@@ -184,10 +184,7 @@ func planText(env Env, _ string) string {
 	var buf strings.Builder
 	fmt.Fprintf(&buf, "goal: %s\n", clip(st.Goal, 300))
 	fmt.Fprintf(&buf, "completed: %d\n", len(st.Completed))
-	from := len(st.Completed) - 8
-	if from < 0 {
-		from = 0
-	}
+	from := max(len(st.Completed)-8, 0)
 	for _, m := range st.Completed[from:] {
 		fmt.Fprintf(&buf, "  [x] %s\n", milestoneLine(m))
 	}

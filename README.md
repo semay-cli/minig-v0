@@ -462,6 +462,8 @@ Evaluated on an **NVIDIA RTX 4060 (8 GB VRAM)** with `Qwen2.5-Coder-7B-Instruct-
 - [`docs/technical.md`](./docs/technical.md): Code structure, run loop, and how to read, change, and maintain the repository.
 - [`docs/client-integration.md`](./docs/client-integration.md): Build a browser UI: architecture, API, streaming, security, and a working example.
 - [`docs/ide-setup.md`](./docs/ide-setup.md): Zed, IntelliJ IDEA, VS Code, and Python service setup.
+- [`docs/running-as-a-service.md`](./docs/running-as-a-service.md): `minig serve` in the background with bash, as a systemd user service, or in Docker (`Dockerfile`, `compose.yaml`).
+- [`docs/nextjs-frontend.md`](./docs/nextjs-frontend.md): a Next.js front end for `minig serve`.
 - [`docs/inside-the-hood.md`](./docs/inside-the-hood.md): One prompt traced through the code, from routing to the verified answer.
 - [`summary.md`](./summary.md): The one-page technical specification.
 - [`AGENT.md`](./AGENT.md): Full agent specification, prompt architectures, and safety contracts.

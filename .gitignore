@@ -1,0 +1,32 @@
+# Settings with secrets (the samples stay tracked)
+.env
+.env.*
+*.env
+!.env.example
+!deploy/minig.env.example
+minig-serve.env
+.env.local
+
+# Keys and certificates
+*.pem
+*.key
+
+# Build output
+/bin/
+/dist/
+*.test
+*.out
+coverage.*
+
+# Python and Node leftovers from examples and checks
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+
+# minig's own run state when the repo itself is the workspace
+/.minig/
+
+# Editors and OS
+*.swp
+.DS_Store

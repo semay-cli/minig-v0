@@ -81,6 +81,8 @@ minig-v0/
 ├── examples/python_sre_client.py
 ├── configs/ide/               # Zed, JetBrains, VS Code samples (full env)
 ├── configs/minig/config.json  # sample ~/.config/minig/config.json
+├── deploy/                    # minigctl, minig-serve.sh, minig.service, minig.env.example
+├── Dockerfile, compose.yaml   # minig serve in a container
 ├── internal/tlsconf/          # certificate verification settings per service
 ├── AGENT.md                   # prompt and safety design notes
 ├── ARCHITECTURE.md            # earlier stage write-up; this file is the current map
