@@ -70,6 +70,18 @@ make build
 export PATH="$PWD/bin:$PATH"
 ```
 
+### Or: use it as a Go package in your own repository
+
+minig is also a library with no dependencies outside the Go standard library. Build the whole agent into your own binary, or mount its HTTP API in your own service:
+
+```go
+import "github.com/semay-cli/minig-v0"
+
+func main() { minig.Main() } // minig serve / acp / mcp / "<goal>", unchanged
+```
+
+See [`docs/library.md`](./docs/library.md) for `minig.NewServer`, `minig.RunGoal`, and installing it behind a corporate proxy or with no network at all.
+
 ---
 
 ## Dual-Mode Runtime
@@ -464,6 +476,7 @@ Evaluated on an **NVIDIA RTX 4060 (8 GB VRAM)** with `Qwen2.5-Coder-7B-Instruct-
 - [`docs/ide-setup.md`](./docs/ide-setup.md): Zed, IntelliJ IDEA, VS Code, and Python service setup.
 - [`docs/running-as-a-service.md`](./docs/running-as-a-service.md): `minig serve` in the background with bash, as a systemd user service, or in Docker (`Dockerfile`, `compose.yaml`).
 - [`docs/nextjs-frontend.md`](./docs/nextjs-frontend.md): a Next.js front end for `minig serve`.
+- [`docs/library.md`](./docs/library.md): minig as a Go package in another repository: `go get`, corporate networks, `minig.Main()`, `minig.NewServer`, `minig.RunGoal`.
 - [`docs/inside-the-hood.md`](./docs/inside-the-hood.md): One prompt traced through the code, from routing to the verified answer.
 - [`summary.md`](./summary.md): The one-page technical specification.
 - [`AGENT.md`](./AGENT.md): Full agent specification, prompt architectures, and safety contracts.

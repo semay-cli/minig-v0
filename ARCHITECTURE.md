@@ -10,9 +10,12 @@
 
 ```
 minig-v0/
-├── cmd/minig/               # Binary entrypoint: CLI driver & HTTP server lifecycle
-│   ├── main.go              # Flag parsing, signal traps, daemon startup
-│   └── main_test.go         # End-to-end integration tests & HTTP tests
+├── minig.go                 # Public library API (package minig): Config, Options, Version
+├── server.go                # NewServer: HTTP API lifecycle, auth, request log
+├── run.go                   # RunGoal, ServeACP, ServeMCP, tool registry setup
+├── cli.go                   # Main / RunCLI: flag parsing, signal traps, modes
+├── cli_test.go              # End-to-end integration tests & HTTP tests
+├── cmd/minig/main.go        # Binary entrypoint: func main() { minig.Main() }
 ├── internal/
 │   ├── agent/               # Agent orchestration & DAG execution engine
 │   │   ├── engine.go        # Main execution loop, synthesis, error diagnostics
@@ -577,7 +580,7 @@ To add support for Ollama, vLLM, or Aphrodite:
 2. Implement `CheckHealth` (query `/api/tags` or `/health`).
 3. Implement `CountTokens` (use `/api/embeddings` or token count heuristic).
 4. Implement `Chat` (POST `/api/chat` mapping `messages` and `tools`).
-5. In `cmd/minig/main.go`, instantiate your client based on a `--provider` flag or URL format:
+5. In `cli.go`, `server.go` and `run.go` (where `llamacpp.NewClientWithAuth` is called), instantiate your client based on a `--provider` flag or URL format:
    ```go
    if strings.Contains(cfg.LlamaURL, "11434") {
        client = ollama.NewClient(...)

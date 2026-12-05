@@ -1,4 +1,4 @@
-package main
+package minig
 
 import (
 	"bytes"

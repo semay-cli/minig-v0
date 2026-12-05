@@ -10,7 +10,7 @@ This document traces the full journey from a user prompt to a final answer, grou
 Your prompt
     │
     ▼
-BOOT          cmd/minig/main.go             Parse flags, load config, pick the workspace, build the tool registry
+BOOT          cli.go                        Parse flags, load config, pick the workspace, build the tool registry
     │                                       (/help, /tools, /status… are answered here with no model call)
     ▼
 STAGE 0       internal/agent/session.go     /agentmd or /compact? Otherwise route the prompt:
@@ -55,7 +55,7 @@ With writes on, every stage also updates `.minig/history.json`, so the next prom
 minig "How many Go source files are in this repo?"
 ```
 
-### Stage 1 — Boot (`cmd/minig/main.go`)
+### Stage 1 — Boot (`cli.go`)
 
 `main()` calls `run()`, which calls `runIO()`. It:
 
@@ -553,7 +553,7 @@ The planner sees the earlier task's changed files, decisions, and open issues wi
 
 | Mechanism | File | What it does |
 |---|---|---|
-| Config and flag parsing | `cmd/minig/main.go` | Maps env vars and CLI flags onto `config.Config`. `buildToolRegistry` gates write tools behind `AllowWrite`. Static slash commands are answered here. |
+| Config and flag parsing | `cli.go`, `run.go` | Maps env vars and CLI flags onto `config.Config`. `buildToolRegistry` gates write tools behind `AllowWrite`. Static slash commands are answered here. |
 | Slash commands | `internal/command/command.go` | Command list, help, static answers. `NeedsEngine` sends `/agentmd` and `/compact` to the engine. |
 | Session history and routing | `internal/agent/session.go → routeSession` | `.minig/history.json`; continue / related / new; `COMPACT_CONTEXT`; `/compact`. |
 | AGENTS.md | `internal/agent/agentmd.go → agentMDCommand` | Repo facts → model draft → ungrounded commands and paths repaired once, then dropped. |

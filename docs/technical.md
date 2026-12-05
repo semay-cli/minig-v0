@@ -10,7 +10,7 @@ The module path is `github.com/semay-cli/minig-v0`. The Go version in `go.mod` i
 
 Read in this order. Each step is one package and answers one question.
 
-1. `cmd/minig/main.go` — which command was typed, and which objects get built before any model call.
+1. `cli.go` (package `minig` at the repo root; `cmd/minig/main.go` only calls `minig.Main`) — which command was typed, and which objects get built before any model call.
 2. `internal/config/config.go` — which knobs exist and which values are illegal.
 3. `internal/command/command.go` — slash commands: which ones Go answers and which ones go to the engine.
 4. `internal/agent/types.go`, then `engine.go`, then `planner.go` — the only place a goal becomes tool calls and a final answer.
@@ -57,7 +57,10 @@ llm/llamacpp
 
 ```text
 minig-v0/
-├── cmd/minig/                 # process entry: main.go, CLI tests, dual-mode tests
+├── minig.go, server.go, run.go # public library API: Config, Options, NewServer, RunGoal, ServeACP/MCP (docs/library.md)
+├── cli.go                    # the command line (Main, RunCLI): flags, modes; serve goes through NewServer
+├── *_test.go                 # CLI, dual-mode and library tests
+├── cmd/minig/                # main.go: func main() { minig.Main() }
 ├── internal/
 │   ├── agent/                 # route → evidence → plan → isolated, verified tasks → synthesis
 │   ├── budget/                # run-wide token ledger and per-task step counter
@@ -117,7 +120,7 @@ minig-v0/
 
 `main` installs a signal context (`Interrupt`, `SIGTERM`) and calls `run`. Tests call `run` or `runIO` with buffers so they never need the real stdin of the test process.
 
-`runIO` (`cmd/minig/main.go`):
+`runIO` (`cli.go`):
 
 1. `config.LoadFromEnv()`.
 2. If the first argument is `serve`, `acp`, or `mcp`, that word is the subcommand and the rest is flags. A goal that starts with those words must be quoted after a flag, or it will be taken as the subcommand.
@@ -551,7 +554,7 @@ type Tool interface {
 3. Bound every output. Reuse `textutil.TruncateBytes`. Do not return unbounded command output.
 4. If the tool can be asked to touch the filesystem, resolve paths with `Workspace.Resolve` or `ResolveExisting`. Do not use `filepath.Join` on user input alone.
 5. Add a test in `builtin_test.go` or `new_tools_test.go` that runs `Execute` without a model.
-6. If `workspace_mode=none` must not see the tool, do not add it to `RegisterHeadless`. The headless test in `cmd/minig/dualmode_test.go` fails if `write_file` appears on `GET /v1/tools` for `minig serve`.
+6. If `workspace_mode=none` must not see the tool, do not add it to `RegisterHeadless`. The headless test in `dualmode_test.go` fails if `write_file` appears on `GET /v1/tools` for `minig serve`.
 
 File tools consult `EditorDelegateFrom(ctx)` first. When an ACP session advertised `fs.readTextFile`, `fs.writeTextFile`, or `terminal`, the matching tool calls the IDE and does not read or write the disk itself. `editViaEditor` in `delegate.go` reads the whole file, applies one exact replacement, and writes it back. CLI runs have no delegate, so the same tools use `safety.Workspace`.
 
@@ -661,10 +664,11 @@ There is no third-party test framework. Use the standard `testing` package and `
 
 | Test | File | What it locks |
 |---|---|---|
-| CLI health, one real micro-run, `--serve` shutdown | `cmd/minig/main_test.go` | flag compatibility and a scripted llama.cpp |
-| Headless serve, schema, API key header, no leftover sandbox | `cmd/minig/dualmode_test.go` | `TestHeadlessServeStructuredRun` |
-| ACP initialize → session/new → session/prompt and `fs/read_text_file` | `cmd/minig/dualmode_test.go` | IDE delegation |
-| `minig mcp` tools/list and tools/call | `cmd/minig/dualmode_test.go` | MCP schemas for every built-in headless and workspace tool |
+| CLI health, one real micro-run, `--serve` shutdown | `cli_test.go` | flag compatibility and a scripted llama.cpp |
+| Headless serve, schema, API key header, no leftover sandbox | `dualmode_test.go` | `TestHeadlessServeStructuredRun` |
+| ACP initialize → session/new → session/prompt and `fs/read_text_file` | `dualmode_test.go` | IDE delegation |
+| `minig mcp` tools/list and tools/call | `dualmode_test.go` | MCP schemas for every built-in headless and workspace tool |
+| Library: `NewServer` options, auth, mounting under a prefix, `Serve` shutdown | `library_test.go` | `example_test.go` holds compile-checked examples |
 | DAG cycle, context isolation, schema enforcement | `internal/agent/engine_test.go` | planner and `RunWithConfig` |
 | Fixed prompt, re-planning, verify step, ingestion | `internal/agent/stages_test.go` | stage-1 restatement and the end-to-end check |
 | Continue/related/new routing, `/compact`, `/agentmd` grounding, evidence, `checkStep`, `fixAndRetry`, edit file view, misuse retries, completion gates, unasked commits dropped, `editGuard` | `internal/agent/session_test.go` | stages 0–3 with scripted model replies |
