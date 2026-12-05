@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // ConsoleErrors opens url in headless Chrome and returns the errors a
@@ -21,6 +23,10 @@ func ConsoleErrors(ctx context.Context, rawURL string, wait time.Duration) ([]st
 	chrome := ChromePath()
 	if chrome == "" {
 		return nil, errors.New("no Chrome or Chromium found; install one or set MINIG_CHROME")
+	}
+	tlsArgs, err := tlsconf.BrowserArgs()
+	if err != nil {
+		return nil, err
 	}
 	profile, err := os.MkdirTemp("", "minig-console-")
 	if err != nil {
@@ -43,8 +49,9 @@ func ConsoleErrors(ctx context.Context, rawURL string, wait time.Duration) ([]st
 		return nil, err
 	}
 	defer outRead.Close()
-	cmd := exec.Command(chrome, "--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-		"--disable-extensions", "--disable-background-networking", "--user-data-dir="+profile, "--remote-debugging-pipe", "about:blank")
+	args := append([]string{"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--disable-extensions", "--disable-background-networking", "--user-data-dir=" + profile, "--remote-debugging-pipe"}, tlsArgs...)
+	cmd := exec.Command(chrome, append(args, "about:blank")...)
 	cmd.ExtraFiles = []*os.File{cmdRead, outWrite}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	err = cmd.Start()

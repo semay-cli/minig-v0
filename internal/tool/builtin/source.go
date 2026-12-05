@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // source is one read-only HTTP service: GitLab, Grafana, Loki, Tempo, or
@@ -28,11 +30,6 @@ type source struct {
 
 const maxSourceBytes = 4 << 20
 
-var sourceClient = &http.Client{
-	Timeout:       30 * time.Second,
-	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-}
-
 // newSource checks an address from the environment.
 func newSource(name, base, setting string) (*source, error) {
 	u, err := url.Parse(strings.TrimSpace(base))
@@ -42,7 +39,17 @@ func newSource(name, base, setting string) (*source, error) {
 	if u.User != nil {
 		return nil, fmt.Errorf("the %s address must not contain a user name or password; use the token setting", name)
 	}
-	return &source{name: name, base: strings.TrimRight(u.String(), "/"), headers: map[string]string{}, setting: setting, client: sourceClient}, nil
+	// GitLab and the observability stack each have their own TLS settings
+	// (MINIG_GITLAB_TLS_*, MINIG_LGTM_TLS_*).
+	prefix := tlsconf.LGTM
+	if name == "GitLab" {
+		prefix = tlsconf.GitLab
+	}
+	client, err := tlsconf.Client(prefix, 30*time.Second, true)
+	if err != nil {
+		return nil, err
+	}
+	return &source{name: name, base: strings.TrimRight(u.String(), "/"), headers: map[string]string{}, setting: setting, client: client}, nil
 }
 
 // header adds a header. Its value is treated as a credential.

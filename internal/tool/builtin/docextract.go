@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/textutil"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 type docExtractTool struct{}
@@ -86,7 +88,11 @@ func fetchDoc(ctx context.Context, rawURL string, maxBytes int) (string, error) 
 	req.Header.Set("User-Agent", "minig/0.1.0 (doc_extract)")
 	req.Header.Set("Accept", "text/html,text/plain,application/json,application/yaml;q=0.9")
 
-	resp, err := http.DefaultClient.Do(req)
+	client, err := tlsconf.Client(tlsconf.Web, 0, false)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch %q: %w", rawURL, err)
 	}

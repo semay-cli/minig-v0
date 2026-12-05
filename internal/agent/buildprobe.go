@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // apiBasePrefixes are path prefixes tried when the spec does not say where the
@@ -84,7 +86,11 @@ func probeGET(ctx context.Context, target string) (int, string, string, error) {
 	if err != nil {
 		return 0, "", "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client, err := tlsconf.Client(tlsconf.Local, 0, false)
+	if err != nil {
+		return 0, "", "", err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", "", err
 	}

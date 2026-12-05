@@ -246,3 +246,29 @@ func TestDBGraphQLGetsTokensWithClientCredentials(t *testing.T) {
 		t.Fatalf("missing secret: %v", err)
 	}
 }
+
+func TestDBGraphQLTLSSettings(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "graphql") {
+			fmt.Fprintf(w, `{"data":{"__schema":%s}}`, dbTestSchema)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("MINIG_DB_GRAPHQL_URL", srv.URL)
+	t.Setenv("MINIG_DB_GRAPHQL_AUTH", "")
+	t.Setenv("MINIG_DB_GRAPHQL_TOKEN_URL", "")
+	t.Setenv("MINIG_DB_GRAPHQL_CLIENT_ID", "")
+	t.Setenv("MINIG_DB_GRAPHQL_CLIENT_SECRET", "")
+	t.Setenv("MINIG_TLS_INSECURE_SKIP_VERIFY", "")
+	t.Setenv("MINIG_DB_GRAPHQL_TLS_INSECURE_SKIP_VERIFY", "")
+
+	if _, err := newDBGraphQLTool().Execute(context.Background(), json.RawMessage(`{"action":"introspect"}`)); err == nil || !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("a self-signed certificate is refused by default: %v", err)
+	}
+	t.Setenv("MINIG_DB_GRAPHQL_TLS_INSECURE_SKIP_VERIFY", "true")
+	if _, err := newDBGraphQLTool().Execute(context.Background(), json.RawMessage(`{"action":"introspect"}`)); err != nil {
+		t.Fatalf("verification off: %v", err)
+	}
+}

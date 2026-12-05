@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 type alertDispatchTool struct{}
@@ -164,7 +166,10 @@ func (t *alertDispatchTool) Execute(ctx context.Context, rawArgs json.RawMessage
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "minig/0.1.0 (alert_dispatch)")
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client, err := tlsconf.Client(tlsconf.Alert, 10*time.Second, false)
+	if err != nil {
+		return "", err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("dispatch alert to %q: %w", targetURL, err)

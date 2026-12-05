@@ -17,6 +17,8 @@ import (
 
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/textutil"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 const (
@@ -62,24 +64,29 @@ func NewClientWithAuth(rawURL, apiKey string, timeout time.Duration, allowRemote
 	if err != nil {
 		return nil, err
 	}
+	transport := &http.Transport{
+		Proxy:                  nil,
+		DisableCompression:     true,
+		DialContext:            (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxConnsPerHost:        4,
+		MaxIdleConns:           8,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeout:        30 * time.Second,
+		TLSHandshakeTimeout:    2 * time.Second,
+		ExpectContinueTimeout:  time.Second,
+		MaxResponseHeaderBytes: 16 * 1024,
+	}
+	// LLAMA_CPP_TLS_* (or MINIG_TLS_*) for an https llama.cpp server.
+	if err := tlsconf.Apply(transport, tlsconf.Llama); err != nil {
+		return nil, err
+	}
 	return &Client{
 		baseURL:     baseURL,
 		apiKey:      strings.TrimSpace(apiKey),
 		allowRemote: allowRemote,
 		timeout:     timeout,
 		http: &http.Client{
-			Transport: &http.Transport{
-				Proxy:                  nil,
-				DisableCompression:     true,
-				DialContext:            (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-				MaxConnsPerHost:        4,
-				MaxIdleConns:           8,
-				MaxIdleConnsPerHost:    4,
-				IdleConnTimeout:        30 * time.Second,
-				TLSHandshakeTimeout:    2 * time.Second,
-				ExpectContinueTimeout:  time.Second,
-				MaxResponseHeaderBytes: 16 * 1024,
-			},
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

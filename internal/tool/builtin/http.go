@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 const (
@@ -136,8 +138,9 @@ func (t *observabilityHTTPTool) Execute(ctx context.Context, rawArgs json.RawMes
 		req.Header.Set("User-Agent", "minig/0.1.0 (observability_http)")
 	}
 
-	client := &http.Client{
-		Timeout: timeout,
+	client, err := tlsconf.Client(tlsconf.HTTP, timeout, false)
+	if err != nil {
+		return "", err
 	}
 
 	resp, err := client.Do(req)

@@ -79,7 +79,9 @@ minig-v0/
 │   └── ui/                    # stderr progress and stdout answer / JSON
 ├── docs/                      # this file, agent-guide.md, ide-setup.md, inside-the-hood.md
 ├── examples/python_sre_client.py
-├── configs/ide/               # Zed, JetBrains, VS Code fragments
+├── configs/ide/               # Zed, JetBrains, VS Code samples (full env)
+├── configs/minig/config.json  # sample ~/.config/minig/config.json
+├── internal/tlsconf/          # certificate verification settings per service
 ├── AGENT.md                   # prompt and safety design notes
 ├── ARCHITECTURE.md            # earlier stage write-up; this file is the current map
 ├── summary.md                 # one-page technical specification
@@ -347,6 +349,7 @@ In tests, `MockProvider.Answer` replies to planning calls without using the resp
 - **Secrets.** `secretColumn` and `secretTable` apply to structure text, reads, filters, sorting, totals, and searches. `page` is the only place rows are read, and it passes each value through `withoutSecrets`, which hides secret fields inside JSON. JSON columns cannot be used in filters.
 - **Key order.** llama.cpp writes keys in schema order, and Go sorts map keys. With sorted keys a lookup had to begin with `columns`, so a reply that began with `next` could never be a lookup. `orderedObject` keeps the order. The planning schemas still use `schemaObject`.
 - **`IN` filters.** The service takes one comma-separated string, so a value that contains a comma is refused.
+- **TLS.** `internal/tlsconf` builds the TLS settings for every outbound connection by prefix (`tlsconf.Prefixes`: `KEYCLOAK`, `MINIG_DB_GRAPHQL`, `MINIG_GITLAB`, `MINIG_LGTM`, `LLAMA_CPP`, `MINIG_WEB`, `MINIG_HTTP`, `MINIG_GRAPHQL`, `MINIG_ALERT`, `MINIG_LOCAL`, `MINIG_BROWSER`): `<PREFIX>_TLS_INSECURE_SKIP_VERIFY` and `<PREFIX>_TLS_CA_FILE`, falling back to `MINIG_TLS_*`. A CA file is added to the system pool; transports are shared per prefix and settings; skip-verify warns once per prefix on stderr. Chrome gets `--ignore-certificate-errors` only from the skip switch. Every HTTP client minig builds goes through it, and `http.DefaultClient` is not used; `internal/auth` takes its client from the caller (`cmd/minig` and `db_graphql` pass a `tlsconf` client).
 - **Credentials.** `db_graphql` sends `MINIG_DB_GRAPHQL_AUTH`, or, when `MINIG_DB_GRAPHQL_TOKEN_URL`, `_CLIENT_ID` and `_CLIENT_SECRET` are set, a bearer token from `auth.ClientCredentials` (client credentials grant, `client_secret_post`, no redirects, HTTPS unless loopback or opted in). One token source per client lives for the whole process, because tools are rebuilt for each prompt; a token is reused until 30 s before `expires_in`. A `401` drops it and retries once with a new one; `403` is not retried. A partial setting makes every call fail with what is missing. Tokens and the secret are redacted.
 - **Tests.** `TestMain` sets `MINIG_DB_GRAPHQL_URL=off` in `agent`, `server`, and `cmd/minig`, so their tests do not use the default database. Two checks of a real service are off by default: `MINIG_LIVE_DB=1 go test ./internal/tool/builtin -run TestLiveCatalog -v` reads primary keys without printing them, and `MINIG_TEST_LIVE_DB=1 MINIG_LIVE_ROUTES="schema.a schema.b" go test ./internal/agent -run TestLiveRoutes -v` reads only structure.
 

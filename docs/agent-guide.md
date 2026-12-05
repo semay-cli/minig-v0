@@ -118,6 +118,7 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_DB_GRAPHQL_CLIENT_ID` / `_CLIENT_SECRET` | | The confidential client for that grant. `MINIG_DB_GRAPHQL_CLIENT_SECRET_FILE` reads the secret from a file instead |
 | `MINIG_DB_GRAPHQL_SCOPE` | | Optional scope for the token request |
 | `MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP` | | `true` allows a plain `http://` token URL on a host other than localhost |
+| `MINIG_TLS_INSECURE_SKIP_VERIFY` / `MINIG_TLS_CA_FILE` | | Certificate verification off, or an extra trusted CA bundle, for every outbound connection; each kind of connection can override them with its own prefix (`KEYCLOAK_`, `MINIG_DB_GRAPHQL_`, `MINIG_GITLAB_`, `MINIG_LGTM_`, `LLAMA_CPP_`, `MINIG_WEB_`, `MINIG_HTTP_`, `MINIG_GRAPHQL_`, `MINIG_ALERT_`, `MINIG_LOCAL_`, `MINIG_BROWSER_`), see [TLS certificate verification](#tls-certificate-verification) |
 | `MINIG_GITLAB_URL` / `_TOKEN` / `_PROJECTS` | | GitLab for `gitlab`. The URL defaults to `https://gitlab.com`. The projects are full paths or ids, separated by commas. Add `_2` to `_9` to each name for more servers |
 | `MINIG_GRAFANA_URL` / `MINIG_GRAFANA_TOKEN` | | Grafana for `lgtm`, which reads Loki, Tempo, and Mimir through it |
 | `MINIG_GRAFANA_LOKI_UID` / `_TEMPO_UID` / `_MIMIR_UID` | | Which data source to use |
@@ -342,7 +343,7 @@ The slash commands from section 3.1 appear in the editor's command menu. `contin
 
 After you rebuild or reinstall `minig`, restart the agent server in the editor (or the editor itself). A running `minig acp` keeps the old binary.
 
-Each developer sets their own model in the IDE config. Restarting minig is not required when you change that file and start a new chat. Ready-made fragments live in [`configs/ide/`](../configs/ide/).
+Each developer sets their own model in the IDE config. Restarting minig is not required when you change that file and start a new chat. The blocks below are the minimum; the full samples in [`configs/ide/`](../configs/ide/) also carry the Keycloak client for the database service, GitLab, Grafana and the write and build settings, and [ide-setup.md](./ide-setup.md#the-settings-in-these-samples) explains each one.
 
 ### Zed
 
@@ -358,7 +359,8 @@ Merge [`configs/ide/zed.settings.json`](../configs/ide/zed.settings.json) into `
       "env": {
         "LLAMA_CPP_URL": "http://127.0.0.1:8080",
         "LLAMA_CPP_API_KEY": "",
-        "LLAMA_CPP_MODEL": "local"
+        "LLAMA_CPP_MODEL": "local",
+        "MINIG_DB_GRAPHQL_URL": "http://localhost:9500"
       }
     }
   }
@@ -380,7 +382,8 @@ Copy [`configs/ide/jetbrains.acp.json`](../configs/ide/jetbrains.acp.json) to `~
       "env": {
         "LLAMA_CPP_URL": "http://127.0.0.1:8080",
         "LLAMA_CPP_API_KEY": "",
-        "LLAMA_CPP_MODEL": "local"
+        "LLAMA_CPP_MODEL": "local",
+        "MINIG_DB_GRAPHQL_URL": "http://localhost:9500"
       }
     }
   }
@@ -402,7 +405,8 @@ Merge [`configs/ide/vscode.settings.json`](../configs/ide/vscode.settings.json) 
       "env": {
         "LLAMA_CPP_URL": "http://127.0.0.1:8080",
         "LLAMA_CPP_API_KEY": "",
-        "LLAMA_CPP_MODEL": "local"
+        "LLAMA_CPP_MODEL": "local",
+        "MINIG_DB_GRAPHQL_URL": "http://localhost:9500"
       }
     }
   }
@@ -452,7 +456,7 @@ Every route but `GET /v1/health` then requires `Authorization: Bearer <access-to
 - The client must be in `aud`, or be `azp`.
 - With `KEYCLOAK_REQUIRED_ROLE`, the role must be in `realm_access.roles` or `resource_access.<client>.roles`.
 
-The keys are fetched at startup, and a URL that cannot be read stops the server. They are fetched again after the refresh interval. A token with an unknown `kid` (Keycloak rotated its keys) causes at most one extra fetch every 30 seconds. An `http://` certificate URL needs `KEYCLOAK_ALLOW_INSECURE_HTTP=true`; use HTTPS in production. If `MINIG_API_KEY` is also set, that static key is still accepted beside tokens. A failed check answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` and does not say which check failed. The same settings can go under `"keycloak"` in `~/.config/minig/config.json`, using the keys `enabled`, `certificate_url`, `issuer`, `client_id`, `required_role`, `jwks_refresh_interval` and `allow_insecure_http`.
+The keys are fetched at startup, and a URL that cannot be read stops the server. They are fetched again after the refresh interval. A token with an unknown `kid` (Keycloak rotated its keys) causes at most one extra fetch every 30 seconds. An `http://` certificate URL needs `KEYCLOAK_ALLOW_INSECURE_HTTP=true`; use HTTPS in production. For a Keycloak with a private CA, set `KEYCLOAK_TLS_CA_FILE`; `KEYCLOAK_TLS_INSECURE_SKIP_VERIFY=true` turns certificate verification off (see [TLS certificate verification](#tls-certificate-verification)). If `MINIG_API_KEY` is also set, that static key is still accepted beside tokens. A failed check answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` and does not say which check failed. The same settings can go under `"keycloak"` in `~/.config/minig/config.json`, using the keys `enabled`, `certificate_url`, `issuer`, `client_id`, `required_role`, `jwks_refresh_interval` and `allow_insecure_http`.
 
 Bind `0.0.0.0` only on a network you trust. The default host in config is `0.0.0.0`. Prefer `127.0.0.1` on a laptop.
 
@@ -688,6 +692,46 @@ Local tools, only when `workspace_mode` is `local` or `ephemeral`:
 
 ---
 
+### TLS certificate verification
+
+Every HTTPS connection minig makes verifies the server's certificate by default, and every one of them can be configured. For a private CA, give minig the CA file and keep verification on. To turn verification off, for example for a test Keycloak with a self-signed certificate, set the switch for that kind of connection, or the global switch for all of them.
+
+| Connection | Prefix | Covers |
+|---|---|---|
+| Keycloak (protecting `minig serve`) | `KEYCLOAK` | The realm's certificate URL (`KEYCLOAK_CERTIFICATE_URL`) |
+| Database service | `MINIG_DB_GRAPHQL` | The GraphQL service and its token endpoint (`MINIG_DB_GRAPHQL_TOKEN_URL`) |
+| GitLab | `MINIG_GITLAB` | Every configured GitLab server |
+| Observability | `MINIG_LGTM` | Grafana, Loki, Tempo and Mimir |
+| Model server | `LLAMA_CPP` | An `https://` llama.cpp server, including `X-LLM-Base-URL` overrides |
+| Web | `MINIG_WEB` | `web_fetch`, `doc_extract`, `web_search` (DuckDuckGo or `MINIG_SEARCH_URL`) |
+| HTTP tool | `MINIG_HTTP` | `observability_http` |
+| GraphQL tool | `MINIG_GRAPHQL` | The generic `graphql` tool |
+| Alerts | `MINIG_ALERT` | `alert_dispatch` webhooks |
+| Local checks | `MINIG_LOCAL` | The agent's checks of services it runs (build probes, API spec pages, `system_inspect` ports) |
+| Browser | `MINIG_BROWSER` | Headless Chrome in `browser_check` and console checks. Only the skip switch applies; Chrome keeps its own certificate store |
+| Everything above | `MINIG` | Used by every connection that has no setting of its own |
+
+Each prefix takes two settings:
+
+- `<PREFIX>_TLS_INSECURE_SKIP_VERIFY=true` turns verification off. `false` turns it on, even when the global `MINIG_TLS_INSECURE_SKIP_VERIFY=true` is set; empty follows the global setting. Any other value stops minig, or the tool, with an error that names the setting.
+- `<PREFIX>_TLS_CA_FILE=/path/ca.pem` adds the PEM certificates in that file to the system's trusted CAs. A file without certificates is an error.
+
+```bash
+# A Keycloak with a private CA: verification stays on.
+export KEYCLOAK_TLS_CA_FILE=/etc/ssl/private-ca.pem
+# A company proxy that re-signs all HTTPS traffic: trust its CA everywhere.
+export MINIG_TLS_CA_FILE=/etc/ssl/company-proxy-ca.pem
+# A test GraphQL service and its Keycloak with self-signed certificates.
+export MINIG_DB_GRAPHQL_TLS_INSECURE_SKIP_VERIFY=true
+# Everything off except the model server (test machine only).
+export MINIG_TLS_INSECURE_SKIP_VERIFY=true
+export LLAMA_CPP_TLS_INSECURE_SKIP_VERIFY=false
+```
+
+With verification off, anyone on the network path can read and change that traffic, including client secrets, tokens and the pages the agent reads. minig prints a warning on stderr the first time each kind of connection is made without verification; editors show it in the agent's log. Prefer a CA file over turning verification off, and prefer one prefix over the global switch. These settings are read from the environment only, not from `config.json`.
+
+These settings are about certificates. A plain `http://` URL for Keycloak or a token endpoint has its own opt-in: `KEYCLOAK_ALLOW_INSECURE_HTTP` and `MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP`.
+
 ### Database service (`db_graphql`)
 
 The service's schema can be browsed at `http://localhost:9500/graphiql`; requests go to `http://localhost:9500/graphql`. `db_graphql` introspects that schema and generates its queries from it. The same data is available through a built-in action or through `action=query`:
@@ -880,6 +924,7 @@ File tools resolve every path under the workspace root and reject symlink escape
 | `port … is already used by another program` | Free the port or name another one, then say `continue`. minig never stops a program it did not start. |
 | `refused the Authorization header` | Set `MINIG_DB_GRAPHQL_AUTH` to the full header value, or set a client for the client credentials grant, then restart minig. |
 | `refused the access token from MINIG_DB_GRAPHQL_TOKEN_URL` | Keycloak issued a token, but the service did not accept it. Give the client's service account the required role, and make db-introspect's client ID appear in `aud` or `azp`. |
+| `x509: certificate signed by unknown authority` | The service uses a private CA: set `<PREFIX>_TLS_CA_FILE` to it, or, for a test setup only, `<PREFIX>_TLS_INSECURE_SKIP_VERIFY=true`. See [TLS certificate verification](#tls-certificate-verification). |
 | `database service login: the token endpoint refused the client` | Wrong client ID or secret, Client authentication off, or Service accounts roles not enabled on the client. |
 | `continue` starts a new task instead of resuming | No unfinished task is recorded. History is written only with writes on in `local` mode; a CLI run needs `--write`. |
 | The agent made a commit you did not ask for | Rebuild: commit, push, tag, deploy, and pull-request steps are now dropped unless the request asks for them. |

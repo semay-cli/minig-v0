@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // graphqlTool sends GraphQL requests. action=introspect reads the schema and
@@ -202,7 +204,11 @@ func (t *graphqlTool) post(ctx context.Context, endpoint, query string, vars map
 	}
 	client := t.client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		c, err := tlsconf.Client(tlsconf.GraphQL, 30*time.Second, false)
+		if err != nil {
+			return nil, err
+		}
+		client = c
 	}
 	resp, err := client.Do(req)
 	if err != nil {

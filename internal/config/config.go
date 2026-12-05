@@ -46,6 +46,10 @@ type Config struct {
 	// MaxAuthorPasses bounds how many passes a planned build runs before it
 	// returns. 0 keeps going until the plan is finished or the client cancels.
 	MaxAuthorPasses int `json:"max_author_passes"`
+	// WorkspaceModeChosen is true when the config file or MINIG_WORKSPACE_MODE
+	// names the workspace mode, so minig serve keeps it instead of its
+	// headless default.
+	WorkspaceModeChosen bool `json:"-"`
 }
 
 // KeycloakConfig is the realm and client whose tokens the HTTP API accepts.
@@ -102,6 +106,10 @@ func LoadFromEnv() (Config, error) {
 		cfgPath := filepath.Join(home, ".config", "minig", "config.json")
 		if data, err := os.ReadFile(cfgPath); err == nil {
 			_ = json.Unmarshal(data, &cfg)
+			var keys map[string]json.RawMessage
+			if json.Unmarshal(data, &keys) == nil {
+				_, cfg.WorkspaceModeChosen = keys["workspace_mode"]
+			}
 		}
 	}
 
@@ -132,6 +140,7 @@ func LoadFromEnv() (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("MINIG_WORKSPACE_MODE")); v != "" {
 		cfg.WorkspaceMode = v
+		cfg.WorkspaceModeChosen = true
 	}
 
 	if v := strings.TrimSpace(os.Getenv("MINIG_API_KEY")); v != "" {

@@ -7,7 +7,24 @@
       "env": {
         "LLAMA_CPP_URL": "http://127.0.0.1:8080",
         "LLAMA_CPP_API_KEY": "",
-        "LLAMA_CPP_MODEL": "local"
+        "LLAMA_CPP_MODEL": "local",
+        "MINIG_ALLOW_WRITE": "true",
+        "MINIG_DB_GRAPHQL_URL": "http://localhost:9500",
+        "MINIG_DB_GRAPHQL_TOKEN_URL": "https://keycloak.example.com/realms/<realm>/protocol/openid-connect/token",
+        "MINIG_DB_GRAPHQL_CLIENT_ID": "<service-account-client-id>",
+        "MINIG_DB_GRAPHQL_CLIENT_SECRET": "<client-secret>",
+        "MINIG_DB_GRAPHQL_SCOPE": "",
+        "MINIG_DB_GRAPHQL_ALLOW_INSECURE_HTTP": "false",
+        "MINIG_DB_GRAPHQL_TLS_INSECURE_SKIP_VERIFY": "",
+        "MINIG_DB_GRAPHQL_TLS_CA_FILE": "",
+        "MINIG_GITLAB_URL": "",
+        "MINIG_GITLAB_TOKEN": "",
+        "MINIG_GITLAB_PROJECTS": "",
+        "MINIG_GRAFANA_URL": "",
+        "MINIG_GRAFANA_TOKEN": "",
+        "MINIG_MAX_AUTHOR_PASSES": "0",
+        "MINIG_TLS_INSECURE_SKIP_VERIFY": "false",
+        "MINIG_TLS_CA_FILE": ""
       }
     }
   }

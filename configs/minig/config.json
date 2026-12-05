@@ -1,0 +1,28 @@
+{
+  "llama_url": "http://127.0.0.1:8080",
+  "llama_api_key": "",
+  "model": "local",
+  "workspace_root": "/home/you/projects",
+  "workspace_mode": "local",
+  "allow_write": true,
+  "server_host": "127.0.0.1",
+  "server_port": 8090,
+  "api_key": "<output of: openssl rand -hex 32>",
+  "cors_origins": [
+    "http://localhost:3000"
+  ],
+  "keycloak": {
+    "enabled": false,
+    "certificate_url": "https://keycloak.example.com/realms/<realm>/protocol/openid-connect/certs",
+    "issuer": "https://keycloak.example.com/realms/<realm>",
+    "client_id": "<client-id>",
+    "required_role": "",
+    "allow_insecure_http": false
+  },
+  "max_micro_tasks": 40,
+  "max_steps_per_task": 16,
+  "task_context_tokens": 16384,
+  "total_run_tokens": 262144,
+  "max_retries": 2,
+  "max_author_passes": 0
+}

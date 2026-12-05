@@ -19,6 +19,8 @@ import (
 	"github.com/semay-cli/minig-v0/internal/llm"
 	"github.com/semay-cli/minig-v0/internal/textutil"
 	"github.com/semay-cli/minig-v0/internal/tool/builtin"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // planBuild carries out an approved project plan. The local model writes each
@@ -786,12 +788,16 @@ func fetchLocal(ctx context.Context, target string) (int, string, string, error)
 	if err != nil {
 		return 0, "", "", err
 	}
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
+	client, err := tlsconf.Client(tlsconf.Local, 15*time.Second, false)
+	if err != nil {
+		return 0, "", "", err
+	}
+	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if len(via) > 5 || !isLoopbackURL(r.URL.String()) {
 			return http.ErrUseLastResponse
 		}
 		return nil
-	}}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, "", "", err

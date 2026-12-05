@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/textutil"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 var (
@@ -84,7 +86,10 @@ func (t *webFetchTool) Execute(ctx context.Context, rawArgs json.RawMessage) (st
 	req.Header.Set("User-Agent", "minig/0.1.0 (web_fetch)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9")
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	client, err := tlsconf.Client(tlsconf.Web, 15*time.Second, false)
+	if err != nil {
+		return "", err
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch %q: %w", rawURL, err)

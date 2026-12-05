@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // browserCheckTool loads a page in headless Chrome and reports what actually
@@ -165,11 +167,16 @@ func RenderPage(ctx context.Context, rawURL string, waitMS int, viewport string,
 	defer os.RemoveAll(profile)
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(waitMS)*time.Millisecond+45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(runCtx, chrome,
+	tlsArgs, err := tlsconf.BrowserArgs()
+	if err != nil {
+		return PageReport{}, err
+	}
+	args := append([]string{
 		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
-		"--disable-extensions", "--disable-background-networking", "--user-data-dir="+profile,
-		"--window-size="+size, "--enable-logging=stderr", "--v=0",
-		fmt.Sprintf("--virtual-time-budget=%d", waitMS), "--dump-dom", u.String())
+		"--disable-extensions", "--disable-background-networking", "--user-data-dir=" + profile,
+		"--window-size=" + size, "--enable-logging=stderr", "--v=0"}, tlsArgs...)
+	args = append(args, fmt.Sprintf("--virtual-time-budget=%d", waitMS), "--dump-dom", u.String())
+	cmd := exec.CommandContext(runCtx, chrome, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil && stdout.Len() == 0 {

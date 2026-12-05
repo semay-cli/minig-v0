@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,5 +137,31 @@ func TestCORSOriginsAreChecked(t *testing.T) {
 		if _, err := LoadFromEnv(); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+func TestWorkspaceModeFromTheConfigFileIsKept(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MINIG_WORKSPACE_MODE", "")
+	if err := os.MkdirAll(filepath.Join(home, ".config", "minig"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(body string) {
+		if err := os.WriteFile(filepath.Join(home, ".config", "minig", "config.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`{"workspace_mode":"local","workspace_root":"` + home + `"}`)
+	if cfg, err := LoadFromEnv(); err != nil || !cfg.WorkspaceModeChosen || cfg.WorkspaceMode != "local" {
+		t.Fatalf("file mode: %+v %v", cfg.WorkspaceMode, err)
+	}
+	write(`{"model":"local"}`)
+	if cfg, err := LoadFromEnv(); err != nil || cfg.WorkspaceModeChosen {
+		t.Fatalf("no mode in the file: %v %v", cfg.WorkspaceModeChosen, err)
+	}
+	t.Setenv("MINIG_WORKSPACE_MODE", "none")
+	if cfg, err := LoadFromEnv(); err != nil || !cfg.WorkspaceModeChosen {
+		t.Fatalf("env mode: %v %v", cfg.WorkspaceModeChosen, err)
 	}
 }

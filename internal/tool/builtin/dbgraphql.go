@@ -12,11 +12,13 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/semay-cli/minig-v0/internal/auth"
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // dbGraphQLTool reads the live database service over GraphQL. The endpoint
@@ -62,6 +64,12 @@ func newDBGraphQLTool() *dbGraphQLTool {
 		auth = defaultDBAuth
 	}
 	t := &dbGraphQLTool{endpoint: endpoint, auth: auth}
+	client, err := tlsconf.Client(tlsconf.DBGraphQL, 30*time.Second, true)
+	if err != nil {
+		t.configErr = fmt.Errorf("database service: %w", err)
+		return t
+	}
+	t.client = client
 	t.tokens, t.configErr = dbTokenSource()
 	return t
 }
@@ -99,10 +107,19 @@ func dbTokenSource() (tokenSource, error) {
 	if cc.TokenURL == "" && cc.ClientID == "" && cc.ClientSecret == "" {
 		return nil, nil
 	}
+	// The token endpoint belongs to this connection, so it shares its TLS
+	// settings (MINIG_DB_GRAPHQL_TLS_*).
+	client, err := tlsconf.Client(tlsconf.DBGraphQL, 15*time.Second, true)
+	if err != nil {
+		return nil, fmt.Errorf("database service login: %w", err)
+	}
+	cc.HTTPClient = client
 	if err := cc.Check(); err != nil {
 		return nil, fmt.Errorf("database service login: %w (settings MINIG_DB_GRAPHQL_TOKEN_URL, MINIG_DB_GRAPHQL_CLIENT_ID, MINIG_DB_GRAPHQL_CLIENT_SECRET)", err)
 	}
-	key := strings.Join([]string{cc.TokenURL, cc.ClientID, cc.ClientSecret, cc.Scope}, "\x00")
+	skip, _ := tlsconf.SkipVerify(tlsconf.DBGraphQL)
+	ca := os.Getenv("MINIG_DB_GRAPHQL_TLS_CA_FILE") + "|" + os.Getenv("MINIG_TLS_CA_FILE")
+	key := strings.Join([]string{cc.TokenURL, cc.ClientID, cc.ClientSecret, cc.Scope, strconv.FormatBool(skip), ca}, "\x00")
 	tokenSourcesMu.Lock()
 	defer tokenSourcesMu.Unlock()
 	if kept := tokenSources[key]; kept != nil {
@@ -434,10 +451,11 @@ func (t *dbGraphQLTool) send(ctx context.Context, target string, body []byte, fr
 	req.Header.Set("Authorization", header)
 	client := t.client
 	if client == nil {
-		client = &http.Client{
-			Timeout:       30 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		c, err := tlsconf.Client(tlsconf.DBGraphQL, 30*time.Second, true)
+		if err != nil {
+			return 0, nil, err
 		}
+		client = c
 	}
 	resp, err := client.Do(req)
 	if err != nil {

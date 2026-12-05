@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // webSearchTool searches the web so an unfamiliar error, library API, or
@@ -109,7 +111,11 @@ func WebSearch(ctx context.Context, query string, limit int) ([]string, error) {
 func (t *webSearchTool) search(ctx context.Context, q string) ([]searchResult, error) {
 	client := t.client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		c, err := tlsconf.Client(tlsconf.Web, 15*time.Second, false)
+		if err != nil {
+			return nil, err
+		}
+		client = c
 	}
 	if searx := strings.TrimSpace(os.Getenv("MINIG_SEARCH_URL")); searx != "" && t.baseURL == "" {
 		return searxSearch(ctx, client, searx, q)

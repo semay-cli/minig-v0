@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 )
 
 // sysInspectTool answers the questions behind "it does not start" or "it is
@@ -181,7 +183,11 @@ func probePort(ctx context.Context, port int) string {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(cctx, http.MethodGet, "http://"+addr+"/", nil)
-	resp, err := http.DefaultClient.Do(req)
+	client, err := tlsconf.Client(tlsconf.Local, 0, false)
+	if err != nil {
+		return "tcp connect: ok; http: " + err.Error() + "\n"
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "tcp connect: ok; http: no HTTP answer (" + clipText(err.Error(), 120) + ")\n"
 	}

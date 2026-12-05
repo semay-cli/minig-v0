@@ -24,6 +24,7 @@ import (
 	"github.com/semay-cli/minig-v0/internal/mcpserver"
 	"github.com/semay-cli/minig-v0/internal/safety"
 	"github.com/semay-cli/minig-v0/internal/server"
+	"github.com/semay-cli/minig-v0/internal/tlsconf"
 	"github.com/semay-cli/minig-v0/internal/tool"
 	"github.com/semay-cli/minig-v0/internal/tool/builtin"
 	"github.com/semay-cli/minig-v0/internal/tool/mcp"
@@ -112,7 +113,7 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 	}
 
 	modeFlag, workspaceFlag, writeFlag := visitedFlags(fs)
-	if cmd == "serve" && !modeFlag && os.Getenv("MINIG_WORKSPACE_MODE") == "" && !workspaceFlag {
+	if cmd == "serve" && !modeFlag && !cfg.WorkspaceModeChosen && !workspaceFlag {
 		cfg.WorkspaceMode = "none"
 		cfg.WorkspaceRoot = ""
 	}
@@ -189,9 +190,15 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 			if err := cfg.Keycloak.Check(); err != nil {
 				return err
 			}
+			// KEYCLOAK_TLS_* (or MINIG_TLS_*) for the realm's certificate URL.
+			kcClient, err := tlsconf.Client(tlsconf.Keycloak, 10*time.Second, false)
+			if err != nil {
+				return fmt.Errorf("Keycloak TLS settings: %w", err)
+			}
 			verifier, err := auth.New(auth.Config{
 				JWKSURL: cfg.Keycloak.CertificateURL, Issuer: cfg.Keycloak.Issuer, ClientID: cfg.Keycloak.ClientID,
 				RequiredRole: cfg.Keycloak.RequiredRole, RefreshInterval: cfg.Keycloak.JWKSRefresh, AllowInsecureHTTP: cfg.Keycloak.AllowInsecureHTTP,
+				HTTPClient: kcClient,
 			})
 			if err != nil {
 				return fmt.Errorf("initialize Keycloak authentication: %w", err)
