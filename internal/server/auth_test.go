@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/semay-cli/minig-v0/internal/auth"
+	"github.com/semay-cli/minig-v0/internal/llm"
 )
 
 // fakeVerifier accepts one token; the real checks are tested in internal/auth.
@@ -57,5 +58,24 @@ func TestBearerTokensProtectTheAPI(t *testing.T) {
 	// Without a key or a verifier, nothing is required.
 	if h := authMiddleware("", nil, next); h == nil {
 		t.Fatal("handler")
+	}
+}
+
+func TestDisableAuthAcceptsEveryRequest(t *testing.T) {
+	srv, _ := setupTestServer(t, &llm.MockProvider{})
+	srv.cfg.APIKey = "static-key"
+	srv.RequireTokens(fakeVerifier{})
+
+	get := func() int {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/tools", nil))
+		return rec.Code
+	}
+	if code := get(); code != http.StatusUnauthorized {
+		t.Fatalf("auth on: want 401, got %d", code)
+	}
+	srv.DisableAuth()
+	if code := get(); code != http.StatusOK {
+		t.Fatalf("auth off: want 200, got %d", code)
 	}
 }

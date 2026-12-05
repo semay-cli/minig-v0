@@ -28,6 +28,8 @@ type Server struct {
 	tools    *tool.Registry
 	mux      *http.ServeMux
 	verifier tokenVerifier
+	// authOff turns the API key and token checks off (DisableAuth).
+	authOff bool
 	// accessLog gets one line per request (LogRequests); nil is off.
 	accessLog io.Writer
 
@@ -61,10 +63,19 @@ func (s *Server) RequireTokens(v tokenVerifier) {
 	s.verifier = v
 }
 
+// DisableAuth accepts every request: no API key and no token is checked,
+// even when they are configured (auth_enabled / MINIG_AUTH_ENABLED=false).
+func (s *Server) DisableAuth() {
+	s.authOff = true
+	s.verifier = nil
+}
+
 // Handler returns the underlying http.Handler wrapped with authentication middleware.
 func (s *Server) Handler() http.Handler {
 	var h http.Handler
-	if s.verifier == nil {
+	if s.authOff {
+		h = corsMiddleware(s.cfg.CORSOrigins, s.mux)
+	} else if s.verifier == nil {
 		h = corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, nil, s.mux))
 	} else {
 		h = corsMiddleware(s.cfg.CORSOrigins, authMiddleware(s.cfg.APIKey, s.verifier, s.mux))

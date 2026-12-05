@@ -7,6 +7,7 @@
   "allow_write": true,
   "server_host": "127.0.0.1",
   "server_port": 8090,
+  "auth_enabled": true,
   "api_key": "<output of: openssl rand -hex 32>",
   "cors_origins": [
     "http://localhost:3000"

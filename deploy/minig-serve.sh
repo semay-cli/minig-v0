@@ -32,10 +32,16 @@ fi
 
 # A server other machines can reach must require a key or a token.
 host="${MINIG_SERVER_HOST:-0.0.0.0}"
-if [[ "$host" != "127.0.0.1" && "$host" != "localhost" && "$host" != "::1" \
-      && -z "${MINIG_API_KEY:-}" && -z "${KEYCLOAK_CERTIFICATE_URL:-}" ]]; then
-  echo "minig-serve: MINIG_SERVER_HOST=$host is reachable from other machines; set MINIG_API_KEY or Keycloak first" >&2
-  exit 1
+auth="$(printf '%s' "${MINIG_AUTH_ENABLED:-}" | tr '[:upper:]' '[:lower:]')"
+if [[ "$host" != "127.0.0.1" && "$host" != "localhost" && "$host" != "::1" ]]; then
+  if [[ "$auth" == "false" || "$auth" == "0" || "$auth" == "f" ]]; then
+    echo "minig-serve: MINIG_AUTH_ENABLED=false with MINIG_SERVER_HOST=$host lets anyone on the network run the agent; use 127.0.0.1, or run 'minig serve' directly behind a gateway that checks callers" >&2
+    exit 1
+  fi
+  if [[ -z "${MINIG_API_KEY:-}" && -z "${KEYCLOAK_CERTIFICATE_URL:-}" ]]; then
+    echo "minig-serve: MINIG_SERVER_HOST=$host is reachable from other machines; set MINIG_API_KEY or Keycloak first" >&2
+    exit 1
+  fi
 fi
 
 exec "$bin" serve

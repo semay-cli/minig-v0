@@ -186,7 +186,18 @@ func runIO(ctx context.Context, args []string, stdin io.Reader, stdout, stderr i
 		if err != nil {
 			return err
 		}
-		if cfg.Keycloak.Enabled {
+		if err := cfg.CheckAuth(); err != nil {
+			return err
+		}
+		if cfg.AuthOff() {
+			// Switched off as a whole: no key check and no Keycloak, even
+			// when their values are set.
+			srv.DisableAuth()
+			fmt.Fprintf(stderr, "authorization is OFF (auth_enabled / MINIG_AUTH_ENABLED = false): every request is accepted\n")
+			if !isLoopbackHost(cfg.ServerHost) {
+				fmt.Fprintf(stderr, "WARNING: %s is reachable from other machines and anyone there can run the agent; keep it behind a gateway that checks callers, or set MINIG_SERVER_HOST=127.0.0.1\n", cfg.ServerHost)
+			}
+		} else if cfg.Keycloak.Enabled {
 			if err := cfg.Keycloak.Check(); err != nil {
 				return err
 			}
@@ -381,4 +392,14 @@ func attachExternalMCP(ctx context.Context, cfg config.Config, reg *tool.Registr
 		}
 	}
 	return cleanup, nil
+}
+
+// isLoopbackHost reports whether a listen host accepts only local
+// connections.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }

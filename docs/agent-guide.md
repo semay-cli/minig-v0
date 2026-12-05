@@ -99,6 +99,7 @@ Leave `llama_api_key` empty for a local `llama-server` with no token. minig then
 | `MINIG_WORKSPACE_MODE` | `--workspace-mode` | `local`, `none`, or `ephemeral` |
 | `MINIG_ALLOW_WRITE` | `--write` | Allow file edits and `workspace_terminal` |
 | `MINIG_ALLOW_REMOTE_LLM` | `--allow-remote` | Allow a non-loopback model URL |
+| `MINIG_AUTH_ENABLED` | auto | Authorization of `minig serve` as a whole. Unset: on when `MINIG_API_KEY` or Keycloak is set. `false`: off, every request is accepted even when a key or Keycloak is set. `true`: required; serve does not start without a key or Keycloak. Also `"auth_enabled"` in `config.json` |
 | `MINIG_API_KEY` | | Bearer token callers must send to `minig serve` |
 | `MINIG_CORS_ORIGINS` | | Comma-separated browser origins (`scheme://host[:port]`) allowed to call `minig serve` directly; empty allows none |
 | `KEYCLOAK_CERTIFICATE_URL`, `KEYCLOAK_ISSUER`, `KEYCLOAK_CLIENT_ID` | | Require Keycloak OAuth2 access tokens on `minig serve` (see Keycloak / OAuth2 bearer-token protection) |
@@ -436,6 +437,18 @@ minig serve --host 127.0.0.1 --port 8090
 `minig serve` sets `workspace_mode=none` unless you also pass `--workspace` or `--workspace-mode`. It does not read `.git` and it does not register `write_file` or the other project tools. `GET /v1/health` stays open even when `MINIG_API_KEY` is set. Every other route then requires `Authorization: Bearer change-me`.
 
 ### Keycloak / OAuth2 bearer-token protection
+
+#### Switching authorization on and off
+
+One setting controls the API key and Keycloak together, in the environment or in `~/.config/minig/config.json` (the environment wins):
+
+| `MINIG_AUTH_ENABLED` / `"auth_enabled"` | Result |
+|---|---|
+| not set | On when `MINIG_API_KEY` or Keycloak is configured, open otherwise (the behaviour before this setting existed) |
+| `false` | Off. No key or token is checked, even when they are set, so you can switch it off without deleting them. The startup line says `authorization is OFF`, with a warning when the host is reachable from other machines |
+| `true` | Required. If neither `MINIG_API_KEY` nor Keycloak is set, `minig serve` stops at startup instead of running open |
+
+`deploy/minig-serve.sh` (and `minigctl`) refuses `false` together with a host other than `127.0.0.1`. Run `minig serve` directly only when a gateway in front of it checks the callers. `KEYCLOAK_ENABLED=false` still turns off only Keycloak and keeps the key.
 
 `minig serve` can require OAuth2 access tokens from a Keycloak realm, using the same variables as db-introspect, so one `.env` can serve both. Setting `KEYCLOAK_CERTIFICATE_URL` turns protection on unless `KEYCLOAK_ENABLED=false` is set:
 

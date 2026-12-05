@@ -32,6 +32,7 @@ The settings you will most likely change:
 |---|---|
 | `MINIG_WORKSPACE` | The folder that holds your projects, such as `/home/bushu/Documents/Enviroment/agent-pg`. Requests can pick any folder inside it. |
 | `MINIG_API_KEY` | `openssl rand -hex 32`. Every caller but `/v1/health` must send it. |
+| `MINIG_AUTH_ENABLED` | Empty: authorization on when a key or Keycloak is set. `false`: off, nothing checked. `true`: refuse to start without a key or Keycloak. |
 | `MINIG_SERVER_PORT` | `8090`. Not 8080 (llama.cpp) and not 7500 (v2-pg2). |
 | `MINIG_DB_GRAPHQL_*` | The database service, and its Keycloak client if it has one. |
 

@@ -23,6 +23,11 @@ type Config struct {
 	ServerHost    string `json:"server_host"`
 	ServerPort    int    `json:"server_port"`
 	APIKey        string `json:"api_key"`
+	// AuthEnabled switches the HTTP API's authorization (API key and
+	// Keycloak) as a whole. nil: on when a key or Keycloak is configured.
+	// false: off, every request is accepted. true: required, and serve
+	// refuses to start without a key or Keycloak.
+	AuthEnabled *bool `json:"auth_enabled,omitempty"`
 	// CORSOrigins are the browser origins (scheme://host[:port]) allowed to
 	// call the HTTP API directly, such as a Next.js app on
 	// http://localhost:3000. Empty means no cross-origin access.
@@ -154,6 +159,14 @@ func LoadFromEnv() (Config, error) {
 				cfg.CORSOrigins = append(cfg.CORSOrigins, o)
 			}
 		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MINIG_AUTH_ENABLED")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("MINIG_AUTH_ENABLED must be a boolean: %w", err)
+		}
+		cfg.AuthEnabled = &v
 	}
 
 	if err := loadKeycloak(&cfg.Keycloak); err != nil {
@@ -352,6 +365,21 @@ func loadKeycloak(k *KeycloakConfig) error {
 	}
 	if k.JWKSRefresh, err = envDuration("KEYCLOAK_JWKS_REFRESH_INTERVAL", k.JWKSRefresh); err != nil {
 		return err
+	}
+	return nil
+}
+
+// AuthOff reports whether authorization of the HTTP API is switched off
+// (auth_enabled / MINIG_AUTH_ENABLED = false).
+func (c Config) AuthOff() bool {
+	return c.AuthEnabled != nil && !*c.AuthEnabled
+}
+
+// CheckAuth is why serve cannot start with the authorization settings, or
+// nil: auth switched on explicitly needs an API key or Keycloak.
+func (c Config) CheckAuth() error {
+	if c.AuthEnabled != nil && *c.AuthEnabled && strings.TrimSpace(c.APIKey) == "" && !c.Keycloak.Enabled {
+		return errors.New("authorization is enabled (MINIG_AUTH_ENABLED / auth_enabled) but neither MINIG_API_KEY nor Keycloak (KEYCLOAK_CERTIFICATE_URL) is set")
 	}
 	return nil
 }

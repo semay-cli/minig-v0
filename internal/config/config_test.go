@@ -165,3 +165,61 @@ func TestWorkspaceModeFromTheConfigFileIsKept(t *testing.T) {
 		t.Fatalf("env mode: %v %v", cfg.WorkspaceModeChosen, err)
 	}
 }
+
+func TestAuthEnabledSwitch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MINIG_API_KEY", "")
+	t.Setenv("KEYCLOAK_CERTIFICATE_URL", "")
+
+	t.Setenv("MINIG_AUTH_ENABLED", "")
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuthEnabled != nil || cfg.AuthOff() || cfg.CheckAuth() != nil {
+		t.Fatalf("unset: want automatic, got %v", cfg.AuthEnabled)
+	}
+
+	t.Setenv("MINIG_AUTH_ENABLED", "true")
+	if cfg, err = LoadFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.CheckAuth() == nil {
+		t.Fatal("true without key or Keycloak: want an error")
+	}
+	cfg.APIKey = "k"
+	if cfg.CheckAuth() != nil {
+		t.Fatal("true with a key: want no error")
+	}
+
+	t.Setenv("MINIG_AUTH_ENABLED", "false")
+	t.Setenv("MINIG_API_KEY", "k")
+	if cfg, err = LoadFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AuthOff() || cfg.CheckAuth() != nil {
+		t.Fatal("false: want auth off even with a key set")
+	}
+
+	t.Setenv("MINIG_AUTH_ENABLED", "maybe")
+	if _, err = LoadFromEnv(); err == nil {
+		t.Fatal("bad value: want an error")
+	}
+
+	// config.json alone switches it too.
+	t.Setenv("MINIG_AUTH_ENABLED", "")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, ".config", "minig"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".config", "minig", "config.json"), []byte(`{"auth_enabled": false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err = LoadFromEnv(); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AuthOff() {
+		t.Fatal("config.json auth_enabled=false: want auth off")
+	}
+}
